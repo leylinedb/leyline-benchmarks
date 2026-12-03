@@ -37,6 +37,10 @@ pub struct ImportArgs {
     #[arg(long)]
     pub graph_id: Option<String>,
 
+    /// Resume an existing pendingStart upload import ID (requires --graph-id and --local-dir).
+    #[arg(long, requires_all = ["graph_id", "local_dir"])]
+    pub resume_import_id: Option<String>,
+
     /// Place newly created graph in this existing graph group ID.
     #[arg(long, conflicts_with = "group_name")]
     pub group_id: Option<String>,
@@ -87,6 +91,13 @@ pub struct ImportArgs {
 }
 
 #[derive(Serialize)]
+pub struct PhaseObservation {
+    pub elapsed_seconds: f64,
+    pub status: String,
+    pub phase: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct ImportReport {
     pub recorded_at_utc: String,
     pub scale: String,
@@ -105,11 +116,14 @@ pub struct ImportReport {
     pub throughput_mb_per_sec: Option<f64>,
     pub rows_read: Option<u64>,
     pub rows_refused: Option<u64>,
+    pub rows_per_sec: Option<f64>,
     pub graph_node_count: Option<u64>,
     pub graph_edge_count: Option<u64>,
     pub graph_size_bytes: Option<u64>,
+    pub compression_ratio: Option<f64>,
     pub graph_generation: Option<u64>,
     pub estimated_idle_usd_per_month: Option<f64>,
+    pub phase_transitions: Vec<PhaseObservation>,
 }
 
 fn parse_region(region: &str) -> Result<GraphHomeRegion> {
@@ -177,33 +191,45 @@ async fn upload_one_file(
             .value()
             .copied()
             .context("multipart upload missing partSizeBytes")? as u64;
+        let part_sem = Arc::new(Semaphore::new(8));
+        let mut part_tasks = Vec::with_capacity(parts.len());
         for part in parts {
+            let permit = part_sem.clone().acquire_owned().await?;
             let part_num = part.part_number as u64;
+            let url = part.url.clone();
             let offset = (part_num - 1) * part_size;
             let len = part_size.min(file.size_bytes.saturating_sub(offset)) as usize;
             let path = file.path.clone();
-            let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                let mut f = File::open(&path)?;
-                f.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; len];
-                f.read_exact(&mut buf)?;
-                Ok(buf)
-            })
-            .await??;
+            let name = file.upload_name.clone();
+            let http = http.clone();
+            part_tasks.push(tokio::spawn(async move {
+                let _permit = permit;
+                let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let mut f = File::open(&path)?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    let mut buf = vec![0u8; len];
+                    f.read_exact(&mut buf)?;
+                    Ok(buf)
+                })
+                .await??;
 
-            let resp = http
-                .put(part.url.as_str())
-                .body(buf)
-                .send()
-                .await
-                .with_context(|| format!("PUT {} part {part_num} failed", file.upload_name))?;
-            if !resp.status().is_success() {
-                bail!(
-                    "PUT {} part {part_num} returned HTTP {}",
-                    file.upload_name,
-                    resp.status().as_u16()
-                );
-            }
+                let resp = http
+                    .put(url.as_str())
+                    .body(buf)
+                    .send()
+                    .await
+                    .with_context(|| format!("PUT {name} part {part_num} failed"))?;
+                if !resp.status().is_success() {
+                    bail!(
+                        "PUT {name} part {part_num} returned HTTP {}",
+                        resp.status().as_u16()
+                    );
+                }
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        for t in part_tasks {
+            t.await??;
         }
     } else {
         bail!(
@@ -379,27 +405,64 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             ("s3_source".to_string(), source, mappings, None, None)
         };
 
-    let created = client
-        .create_import(
-            CreateImportInput::builder()
-                .organization_id(conn.organization_id.clone())
-                .graph_id(graph_id.clone())
-                .format(ImportFormat::Csv)
-                .csv(CsvOptions::builder().delimiter("|".to_string()).build())
-                .mappings(mappings)
-                .source(source)
-                .build()?,
-        )
-        .await
-        .context("create_import failed")?;
+    let (import_id, pending_files) = if let Some(existing_id) = &args.resume_import_id {
+        let job = client
+            .get_import(
+                GetImportInput::builder()
+                    .organization_id(conn.organization_id.clone())
+                    .graph_id(graph_id.clone())
+                    .import_id(existing_id.clone())
+                    .build()?,
+            )
+            .await
+            .context("get_import failed for --resume-import-id")?
+            .import;
+        let uploaded_names: BTreeSet<String> = match &job.source {
+            leylinedb::ImportSourceState::Upload(up) => up
+                .files
+                .iter()
+                .filter(|f| format!("{:?}", f.status).eq_ignore_ascii_case("uploaded"))
+                .map(|f| f.name.clone())
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        let remaining: Option<Vec<LocalDatasetFile>> = local_files.map(|fs| {
+            fs.into_iter()
+                .filter(|f| !uploaded_names.contains(&f.upload_name))
+                .collect()
+        });
+        eprintln!(
+            "Resuming import {existing_id}: {} files already uploaded, {} remaining",
+            uploaded_names.len(),
+            remaining.as_ref().map(Vec::len).unwrap_or(0)
+        );
+        (existing_id.clone(), remaining)
+    } else {
+        let created = client
+            .create_import(
+                CreateImportInput::builder()
+                    .organization_id(conn.organization_id.clone())
+                    .graph_id(graph_id.clone())
+                    .format(ImportFormat::Csv)
+                    .csv(CsvOptions::builder().delimiter("|".to_string()).build())
+                    .mappings(mappings)
+                    .source(source)
+                    .build()?,
+            )
+            .await
+            .context("create_import failed")?;
 
-    let import_id = created.import.id.clone();
-    eprintln!("Created import {import_id} (mode={mode})");
+        let import_id = created.import.id.clone();
+        eprintln!("Created import {import_id} (mode={mode})");
+        (import_id, local_files)
+    };
 
     let mut upload_seconds = None;
-    let file_count = local_files.as_ref().map(Vec::len);
+    let file_count = pending_files.as_ref().map(Vec::len);
 
-    if let Some(files) = local_files {
+    if let Some(files) = pending_files
+        && !files.is_empty()
+    {
         let upload_start = Instant::now();
         let sem = Arc::new(Semaphore::new(args.upload_concurrency.max(1)));
         let http = reqwest::Client::builder()
@@ -415,14 +478,18 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             let iid = import_id.clone();
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                upload_one_file(&client, &http, &org, &gid, &iid, &f).await
+                let fname = f.upload_name.clone();
+                let mb = f.size_bytes as f64 / 1e6;
+                upload_one_file(&client, &http, &org, &gid, &iid, &f).await?;
+                eprintln!("  uploaded {fname} ({mb:.1} MB)");
+                Ok::<(), anyhow::Error>(())
             }));
         }
         for t in tasks {
             t.await??;
         }
         let elapsed = upload_start.elapsed().as_secs_f64();
-        eprintln!("Uploaded all files in {elapsed:.1}s");
+        eprintln!("Uploaded files in {elapsed:.1}s");
         upload_seconds = Some(elapsed);
     }
 
@@ -439,6 +506,8 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
 
     let import_start = Instant::now();
     let mut last_line = String::new();
+    let mut phase_transitions = Vec::new();
+    let mut last_phase_key = String::new();
     let final_job = loop {
         tokio::time::sleep(Duration::from_secs(args.poll_seconds)).await;
         let out = client
@@ -452,6 +521,17 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             .await
             .context("get_import failed")?;
         let job = out.import;
+        let elapsed = import_start.elapsed().as_secs_f64();
+        let phase_str = job.phase.value().map(|p| format!("{p:?}"));
+        let phase_key = format!("{:?}|{:?}", job.status, phase_str);
+        if phase_key != last_phase_key {
+            phase_transitions.push(PhaseObservation {
+                elapsed_seconds: elapsed,
+                status: format!("{:?}", job.status),
+                phase: phase_str,
+            });
+            last_phase_key = phase_key;
+        }
         let line = format!(
             "status={:?} phase={:?} counts={:?}",
             job.status,
@@ -459,7 +539,7 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             job.counts.value()
         );
         if line != last_line {
-            eprintln!("  {:6.0}s {}", import_start.elapsed().as_secs_f64(), line);
+            eprintln!("  {:6.0}s {}", elapsed, line);
             last_line = line;
         }
         match job.status {
@@ -500,6 +580,14 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
     let estimated_idle_usd_per_month = graph_size_bytes.map(|b| (b as f64 / 1e9) * 0.023);
 
     let counts = final_job.counts.value();
+    let rows_read = counts.and_then(|c| c.rows_read.value().map(|v| *v as u64));
+    let rows_refused = counts.and_then(|c| c.rows_refused.value().map(|v| *v as u64));
+    let rows_per_sec = rows_read.map(|r| r as f64 / import_wall_seconds.max(0.001));
+    let compression_ratio = match (source_bytes_for_rate, graph_size_bytes) {
+        (Some(src), Some(sz)) if sz > 0 => Some(src as f64 / sz as f64),
+        _ => None,
+    };
+
     let report = ImportReport {
         recorded_at_utc: Utc::now().to_rfc3339(),
         scale: args.scale,
@@ -516,13 +604,16 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
         import_wall_seconds,
         billed_source_bytes,
         throughput_mb_per_sec,
-        rows_read: counts.and_then(|c| c.rows_read.value().map(|v| *v as u64)),
-        rows_refused: counts.and_then(|c| c.rows_refused.value().map(|v| *v as u64)),
+        rows_read,
+        rows_refused,
+        rows_per_sec,
         graph_node_count,
         graph_edge_count,
         graph_size_bytes,
+        compression_ratio,
         graph_generation,
         estimated_idle_usd_per_month,
+        phase_transitions,
     };
 
     let json = serde_json::to_string_pretty(&report)?;

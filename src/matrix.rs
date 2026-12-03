@@ -66,6 +66,7 @@ pub struct LatencySummary {
 #[derive(Clone, Debug, Serialize)]
 pub struct QueryShapeReport {
     pub name: String,
+    pub category: String,
     pub description: String,
     pub cypher: String,
     pub estimated_read_units: Option<u64>,
@@ -381,6 +382,7 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
             let warm_summary = summarize(&warm_trials);
             QueryShapeReport {
                 name: case.name.to_string(),
+                category: case.category.to_string(),
                 description: case.description.to_string(),
                 cypher: case.cypher.to_string(),
                 estimated_read_units: est_ru,
