@@ -9,10 +9,10 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::Args;
 use leylinedb::{
-    CompleteImportFileUploadInput, CreateGraphInput, CreateImportInput, CsvOptions, GetGraphInput,
-    GetImportConnectorInput, GetImportInput, GraphHomeRegion, ImportFileSpec, ImportFormat,
-    ImportSource, ImportStatus, LeylineClient, S3ImportSource, StartImportFileUploadInput,
-    StartImportInput, UploadImportSource,
+    CompleteImportFileUploadInput, CreateGraphGroupInput, CreateGraphInput, CreateImportInput,
+    CsvOptions, GetGraphInput, GetImportConnectorInput, GetImportInput, GraphHomeRegion,
+    ImportFileSpec, ImportFormat, ImportSource, ImportStatus, LeylineClient, ListGraphGroupsInput,
+    S3ImportSource, StartImportFileUploadInput, StartImportInput, UploadImportSource,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -36,6 +36,14 @@ pub struct ImportArgs {
     /// Reuse an existing empty graph ID instead of creating a new one.
     #[arg(long)]
     pub graph_id: Option<String>,
+
+    /// Place newly created graph in this existing graph group ID.
+    #[arg(long, conflicts_with = "group_name")]
+    pub group_id: Option<String>,
+
+    /// Find or create a graph group by name and place the newly created graph in it.
+    #[arg(long)]
+    pub group_name: Option<String>,
 
     /// Home region for newly created graph (us-east-1 or eu-west-1).
     #[arg(long, default_value = "us-east-1")]
@@ -224,6 +232,48 @@ async fn upload_one_file(
     Ok(())
 }
 
+async fn resolve_or_create_group(
+    client: &LeylineClient,
+    org_id: &str,
+    group_name: &str,
+) -> Result<String> {
+    let mut next_token: Option<String> = None;
+    loop {
+        let mut builder = ListGraphGroupsInput::builder().organization_id(org_id.to_string());
+        if let Some(tok) = next_token.take() {
+            builder = builder.next_token(tok);
+        }
+        let page = client
+            .list_graph_groups(builder.build()?)
+            .await
+            .context("list_graph_groups failed")?;
+        if let Some(found) = page.groups.into_iter().find(|g| g.name == group_name) {
+            eprintln!("Using existing graph group {} ({})", found.id, found.name);
+            return Ok(found.id);
+        }
+        match page.next_token.value() {
+            Some(tok) if !tok.is_empty() => next_token = Some(tok.clone()),
+            _ => break,
+        }
+    }
+
+    let created = client
+        .create_graph_group(
+            CreateGraphGroupInput::builder()
+                .organization_id(org_id.to_string())
+                .name(group_name.to_string())
+                .description(format!("Benchmark graphs ({group_name})"))
+                .build()?,
+        )
+        .await
+        .with_context(|| format!("create_graph_group('{group_name}') failed"))?;
+    eprintln!(
+        "Created graph group {} ({})",
+        created.group.id, created.group.name
+    );
+    Ok(created.group.id)
+}
+
 pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()> {
     if args.local_dir.is_none() && args.s3_bucket.is_none() {
         bail!(
@@ -247,18 +297,27 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
         .clone()
         .unwrap_or_else(|| format!("snb-{}-{}", args.scale, Utc::now().timestamp()));
 
+    let resolved_group_id = match (&args.group_id, &args.group_name) {
+        (Some(id), _) => Some(id.clone()),
+        (None, Some(name)) => {
+            Some(resolve_or_create_group(&client, &conn.organization_id, name).await?)
+        }
+        (None, None) => None,
+    };
+
     let graph_id = match &args.graph_id {
         Some(id) => id.clone(),
         None => {
+            let mut builder = CreateGraphInput::builder()
+                .organization_id(conn.organization_id.clone())
+                .name(graph_name.clone())
+                .description(format!("LDBC SNB {} benchmark graph", args.scale))
+                .home_region(parse_region(&args.home_region)?);
+            if let Some(gid) = &resolved_group_id {
+                builder = builder.group_id(gid.clone());
+            }
             let out = client
-                .create_graph(
-                    CreateGraphInput::builder()
-                        .organization_id(conn.organization_id.clone())
-                        .name(graph_name.clone())
-                        .description(format!("LDBC SNB {} benchmark graph", args.scale))
-                        .home_region(parse_region(&args.home_region)?)
-                        .build()?,
-                )
+                .create_graph(builder.build()?)
                 .await
                 .context("create_graph failed")?;
             eprintln!("Created graph {} ({})", out.graph.id, out.graph.name);

@@ -32,9 +32,10 @@ chmod +x datagen/generate_snb.sh
 export LEYLINE_API_KEY="your-api-key"
 export LEYLINE_ORGANIZATION_ID="your-org-id"
 
-# 4. Import SF1 into a new graph
+# 4. Import SF1 into a new graph (optionally placed in a graph group)
 ./target/release/leyline-benchmarks import \
   --scale sf1 \
+  --group-name load-tests \
   --local-dir ./data/snb-sf1 \
   --out results/sf1/import.json
 
