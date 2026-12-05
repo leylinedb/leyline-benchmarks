@@ -16,6 +16,7 @@ use crate::jobs::{JobOutcome, cypher_float, first_job_rows, run_query_job};
 use crate::meta::RunMetadata;
 use crate::pricing::RateCard;
 use crate::queries::SampledKeys;
+use crate::stats::shown;
 
 #[derive(Args, Debug)]
 pub struct AlgorithmsArgs {
@@ -604,14 +605,17 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
             job,
         };
         eprintln!(
-            "Finished {algo}: status={} wall={:.1}s ru={:?} usd={:?}",
-            run.job.status, run.wall_seconds, run.actual_read_units, run.estimated_customer_usd
+            "Finished {algo}: status={} wall={:.1}s read_units={} usd={}",
+            run.job.status,
+            run.wall_seconds,
+            shown(run.actual_read_units),
+            shown(run.estimated_customer_usd.map(|usd| format!("{usd:.4}")))
         );
         match &run.write_back {
             Some(check) => eprintln!(
-                "  write-back: nodes_written={} read_back={:?} ({}) verified={} {}",
+                "  write-back: nodes_written={} read_back={} ({}) verified={} {}",
                 check.nodes_written,
-                check.read_back_count,
+                shown(check.read_back_count),
                 check.read_back_method.as_deref().unwrap_or("not read"),
                 check.verified,
                 check.problems.join("; ")

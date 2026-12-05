@@ -21,7 +21,7 @@ use crate::queries::{
     BENCH_INDEX_ID, BENCH_INDEX_LABEL, BENCH_INDEX_PROPERTY, KeyMode, MATRIX_SHAPE_COUNT,
     QueryCase, SampledKeys, build_matrix_cases, str_param,
 };
-use crate::stats;
+use crate::stats::{self, shown, shown_1};
 
 #[derive(Args, Debug)]
 pub struct MatrixArgs {
@@ -514,7 +514,7 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
     for name in args.shapes.iter().chain(args.cold_shape.iter()) {
         if !cases.iter().any(|c| c.name == name) {
             let known: Vec<&str> = cases.iter().map(|c| c.name).collect();
-            bail!("unknown shape '{name}'; shapes are {known:?}");
+            bail!("unknown shape '{name}'; shapes are {}", known.join(", "));
         }
     }
     let cold_only = args
@@ -640,7 +640,7 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
             let (params, key) = case.params_for(&keys, trial, args.key_mode);
             let sample = run_one_trial(&client, org, graph, case, params, key, &tag).await;
             eprintln!(
-                "  [{} r{}] {:28} {:8.1} ms  cold_flag={:?}  open={:?}  exec={:?}  ru={:?}  err={:?}",
+                "  [{} r{}] {:28} {:8.1} ms  cold_flag={}  open_ms={}  exec_ms={}  read_units={}  err={}",
                 if position == 0 {
                     "first-after-idle"
                 } else {
@@ -649,11 +649,14 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
                 round + 1,
                 case.name,
                 sample.client_ms,
-                sample.cold_flag,
-                sample.server_open_ms,
-                sample.server_exec_ms,
-                sample.read_units,
-                sample.error.as_ref().map(ErrorDetail::count_key)
+                shown(sample.cold_flag),
+                shown_1(sample.server_open_ms),
+                shown_1(sample.server_exec_ms),
+                shown(sample.read_units),
+                sample
+                    .error
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), ErrorDetail::count_key)
             );
             if position == 0 {
                 cold_by_case[idx].push(sample);
@@ -687,7 +690,7 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
         }
         let s = summarize(&warm_by_case[idx]);
         eprintln!(
-            "  [warm] {:28} p50={:8.1} ms  p95={}  sd={}  open50={:?}  exec50={:?}  ru={:?}  keys={}  err={}",
+            "  [warm] {:28} p50={:8.1} ms  p95={}  sd={}  open50_ms={}  exec50_ms={}  read_units={}  keys={}  err={}",
             case.name,
             s.p50_ms.unwrap_or(-1.0),
             s.p95_ms
@@ -696,9 +699,9 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
             s.stddev_ms
                 .map(|v| format!("{v:.1}"))
                 .unwrap_or_else(|| "n/a".to_string()),
-            s.server_open_p50_ms,
-            s.server_exec_p50_ms,
-            s.read_units_median,
+            shown_1(s.server_open_p50_ms),
+            shown_1(s.server_exec_p50_ms),
+            shown(s.read_units_median),
             s.distinct_keys,
             s.errors
         );
@@ -720,10 +723,10 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
                     )
                     .await;
                     eprintln!(
-                        "    job {}: {:.1} s, read units {:?}",
+                        "    job {}: {:.1} s, read units {}",
                         outcome.status,
                         outcome.wall_ms / 1000.0,
-                        outcome.read_units
+                        shown(outcome.read_units)
                     );
                     fallback_by_case[idx] = Some(outcome);
                 }

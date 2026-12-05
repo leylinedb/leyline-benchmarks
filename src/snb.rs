@@ -249,7 +249,10 @@ pub fn mapped_header(kind: &str, columns: &[String]) -> Result<String> {
             );
         }
         if !columns.iter().any(|c| c == "id") {
-            bail!("node type '{kind}' has no 'id' column in {columns:?}");
+            bail!(
+                "node type '{kind}' has no 'id' column; its columns are {}",
+                columns.join(", ")
+            );
         }
         let mapped: Vec<String> = columns
             .iter()
@@ -269,7 +272,10 @@ pub fn mapped_header(kind: &str, columns: &[String]) -> Result<String> {
     })?;
     for needed in [spec.src_col, spec.dst_col] {
         if !columns.iter().any(|c| c == needed) {
-            bail!("edge type '{kind}' has no '{needed}' column in {columns:?}");
+            bail!(
+                "edge type '{kind}' has no '{needed}' column; its columns are {}",
+                columns.join(", ")
+            );
         }
     }
     let mapped: Vec<String> = columns
@@ -376,6 +382,16 @@ pub enum FkLayout {
     CompositeMergedFk,
 }
 
+impl std::fmt::Display for FkLayout {
+    /// The layout's datagen name, as in its output path.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FkLayout::CompositeProjectedFk => "composite-projected-fk",
+            FkLayout::CompositeMergedFk => "composite-merged-fk",
+        })
+    }
+}
+
 /// What rows a dataset directory holds.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -388,6 +404,16 @@ pub enum SnapshotKind {
     Raw,
     /// Written by `prepare`: clean projected files of the rows alive at one instant.
     Prepared,
+}
+
+impl std::fmt::Display for SnapshotKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SnapshotKind::BiInitialSnapshot => "bi initial_snapshot",
+            SnapshotKind::Raw => "raw mode",
+            SnapshotKind::Prepared => "prepared",
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -987,7 +1013,7 @@ pub fn prepare_dataset(
         .filter(|kind| !counts.contains_key(*kind))
         .collect();
     if !missing.is_empty() {
-        bail!("prepare produced no output for {missing:?}");
+        bail!("prepare produced no output for {}", missing.join(", "));
     }
 
     let summary = PrepareSummary {
@@ -1053,7 +1079,7 @@ pub fn ensure_prepared(
         }
     }
     eprintln!(
-        "Preparing {:?} {:?} dataset into {} ...",
+        "Preparing the {}, {} dataset into {} ...",
         src.layout,
         src.snapshot,
         out.display()
@@ -1819,6 +1845,55 @@ mod tests {
         );
         // The manifest on disk is the new one.
         assert_eq!(read_prepare_manifest(out.path()).unwrap(), Some(early));
+    }
+
+    #[test]
+    fn an_interrupted_prepare_is_done_again_not_served() {
+        let src = TempDir::new("interrupted-src");
+        let out = TempDir::new("interrupted-out");
+        write_raw_projected(&src);
+        let dataset = resolve_local_dataset(src.path()).unwrap();
+        let fresh = ensure_prepared(&dataset, out.path(), &cutoff()).unwrap();
+        let forum = out.path().join("dynamic/Forum/part-0.csv");
+        let complete = read(&forum);
+
+        // Stopped after the manifest was written, before the marker was removed:
+        // the directory looks complete, and is not.
+        std::fs::write(out.path().join(IN_PROGRESS_MARKER), "").unwrap();
+        std::fs::write(&forum, "half a ro").unwrap();
+        std::fs::write(out.path().join("dynamic/Forum/stray.csv"), "x").unwrap();
+        let redone = ensure_prepared(&dataset, out.path(), &cutoff()).unwrap();
+        assert_eq!(redone, fresh);
+        assert_eq!(read(&forum), complete);
+        assert!(!out.path().join(IN_PROGRESS_MARKER).exists());
+        assert!(!out.path().join("dynamic/Forum/stray.csv").exists());
+
+        // Stopped before the manifest was written: still its own directory to redo.
+        std::fs::write(out.path().join(IN_PROGRESS_MARKER), "").unwrap();
+        std::fs::remove_file(out.path().join(PREPARED_MANIFEST)).unwrap();
+        std::fs::write(&forum, "half a ro").unwrap();
+        let redone = ensure_prepared(&dataset, out.path(), &cutoff()).unwrap();
+        assert_eq!(redone, fresh);
+        assert_eq!(read(&forum), complete);
+        assert!(!out.path().join(IN_PROGRESS_MARKER).exists());
+        assert_eq!(read_prepare_manifest(out.path()).unwrap(), Some(fresh));
+    }
+
+    #[test]
+    fn layouts_and_snapshots_print_under_their_datagen_names() {
+        assert_eq!(
+            FkLayout::CompositeMergedFk.to_string(),
+            "composite-merged-fk"
+        );
+        assert_eq!(
+            FkLayout::CompositeProjectedFk.to_string(),
+            "composite-projected-fk"
+        );
+        assert_eq!(SnapshotKind::Raw.to_string(), "raw mode");
+        assert_eq!(
+            SnapshotKind::BiInitialSnapshot.to_string(),
+            "bi initial_snapshot"
+        );
     }
 
     #[test]

@@ -441,8 +441,12 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
                     }
                 } else {
                     eprintln!(
-                        "Hot-tag job ended {}: {:?}",
-                        outcome.status, outcome.failure_reason
+                        "Hot-tag job ended {}: {}",
+                        outcome.status,
+                        outcome
+                            .failure_reason
+                            .as_deref()
+                            .unwrap_or("no reason given")
                     );
                 }
             }

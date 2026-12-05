@@ -46,6 +46,18 @@ pub enum WorkloadKind {
     Mixed,
 }
 
+impl std::fmt::Display for WorkloadKind {
+    /// The name the `--mode` flag takes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            WorkloadKind::Read => "read",
+            WorkloadKind::SyncWrite => "sync-write",
+            WorkloadKind::QueuedWrite => "queued-write",
+            WorkloadKind::Mixed => "mixed",
+        })
+    }
+}
+
 /// How request send times are spaced within a stage.
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -54,6 +66,16 @@ pub enum ArrivalProcess {
     Poisson,
     /// One request every `1/rate` seconds: the smoothest possible load.
     Fixed,
+}
+
+impl std::fmt::Display for ArrivalProcess {
+    /// The name the `--arrival` flag takes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ArrivalProcess::Poisson => "poisson",
+            ArrivalProcess::Fixed => "fixed",
+        })
+    }
 }
 
 #[derive(Args, Debug)]
@@ -1472,7 +1494,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
             .unwrap_or_else(|| "n/a".to_string())
     };
     eprintln!(
-        "  {label} ({total_rate:.0} req/s offered, {:?}): ok={} ({achieved:.1} req/s) err={} dropped={} p50={} p95={} p99={}",
+        "  {label} ({total_rate:.0} req/s offered, {} arrivals): ok={} ({achieved:.1} req/s) err={} dropped={} p50={} p95={} p99={}",
         env.arrival,
         agg.completed_ok,
         agg.errors_total,

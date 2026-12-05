@@ -16,6 +16,7 @@ use crate::import::write_json_file;
 use crate::jobs::seconds_between;
 use crate::meta::RunMetadata;
 use crate::pricing::{self, RateCard};
+use crate::stats::shown;
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
@@ -266,9 +267,11 @@ pub async fn run_export(conn: &ConnectionConfig, args: ExportArgs) -> Result<()>
             });
         }
         eprintln!(
-            "  {:6.0}s status={} nodes={nodes:?} edges={edges:?}",
+            "  {:6.0}s status={} nodes={} edges={}",
             elapsed.as_secs_f64(),
-            job.status.as_str()
+            job.status.as_str(),
+            shown(nodes),
+            shown(edges)
         );
         let ended = matches!(
             job.status,

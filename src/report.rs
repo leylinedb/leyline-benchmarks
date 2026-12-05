@@ -120,15 +120,11 @@ fn validate_same_run(reports: &[LadderReport], min_overlap: f64) -> Result<()> {
         differs("graph_id", &first.graph_id, &other.graph_id)?;
         differs("scale", &first.scale, &other.scale)?;
         differs("endpoint", &first.endpoint, &other.endpoint)?;
-        differs(
-            "mode",
-            &format!("{:?}", first.mode),
-            &format!("{:?}", other.mode),
-        )?;
+        differs("mode", &first.mode.to_string(), &other.mode.to_string())?;
         differs(
             "arrival",
-            &format!("{:?}", first.arrival),
-            &format!("{:?}", other.arrival),
+            &first.arrival.to_string(),
+            &other.arrival.to_string(),
         )?;
         differs(
             "cli_version",
@@ -389,7 +385,7 @@ pub fn render_markdown(report: &LadderReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Graph `{}` ({}), mode {:?}, {:?} arrivals, {} worker(s), {} over CLI {} ({}).\n",
+        "Graph `{}` ({}), mode {}, {} arrivals, {} worker(s), {} over CLI {} ({}).\n",
         report.graph_id,
         report.scale,
         report.mode,

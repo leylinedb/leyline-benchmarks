@@ -27,6 +27,7 @@ use crate::snb::{
     ensure_prepared, missing_types, read_local_headers, read_prepare_manifest,
     resolve_local_dataset, standard_snb_headers,
 };
+use crate::stats::shown;
 
 /// Where datagen `--mode bi --explode-edges` puts the bulk-load CSVs.
 pub const BI_PROJECTED_RELATIVE_PATH: &str =
@@ -540,103 +541,103 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
         None => None,
     };
 
-    let (mode, source, mappings, local_files, local_source_bytes, dataset) = if let Some(plan) =
-        local_plan
-    {
-        let total_bytes: u64 = plan.files.iter().map(|f| f.size_bytes).sum();
-        let headers = read_local_headers(&plan.files)?;
-        let absent = missing_types(&headers, &types);
-        if !absent.is_empty() {
-            bail!(
-                "the dataset has no files for {absent:?}: the import would build a graph without them"
+    let (mode, source, mappings, local_files, local_source_bytes, dataset) =
+        if let Some(plan) = local_plan {
+            let total_bytes: u64 = plan.files.iter().map(|f| f.size_bytes).sum();
+            let headers = read_local_headers(&plan.files)?;
+            let absent = missing_types(&headers, &types);
+            if !absent.is_empty() {
+                bail!(
+                    "the dataset has no files for {}: the import would build a graph without them",
+                    absent.join(", ")
+                );
+            }
+            let mappings = build_import_mappings(&headers, false)?;
+            let specs: Vec<ImportFileSpec> = plan
+                .files
+                .iter()
+                .map(|f| {
+                    ImportFileSpec::builder()
+                        .name(f.upload_name.clone())
+                        .size_bytes(f.size_bytes as i64)
+                        .build()
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            let source = ImportSource::Upload(UploadImportSource::builder().files(specs).build()?);
+            eprintln!(
+                "Discovered {} files ({:.2} MB) across {} types",
+                plan.files.len(),
+                total_bytes as f64 / 1e6,
+                headers.len()
             );
-        }
-        let mappings = build_import_mappings(&headers, false)?;
-        let specs: Vec<ImportFileSpec> = plan
-            .files
-            .iter()
-            .map(|f| {
-                ImportFileSpec::builder()
-                    .name(f.upload_name.clone())
-                    .size_bytes(f.size_bytes as i64)
-                    .build()
-            })
-            .collect::<std::result::Result<_, _>>()?;
-        let source = ImportSource::Upload(UploadImportSource::builder().files(specs).build()?);
-        eprintln!(
-            "Discovered {} files ({:.2} MB) across {} types",
-            plan.files.len(),
-            total_bytes as f64 / 1e6,
-            headers.len()
-        );
-        let dataset = DatasetProvenance {
-            imported_layout: FkLayout::CompositeProjectedFk,
-            source_layout: Some(plan.source_layout),
-            source_snapshot: Some(plan.source_snapshot),
-            snapshot_semantics: snapshot_semantics(
-                plan.source_snapshot,
-                plan.snapshot_at.as_deref(),
-            ),
-            node_types_imported,
-            edge_types_imported,
-            complete_topology: types_missing.is_empty(),
-            types_missing: types_missing.clone(),
-            knows: KNOWS_NOTE,
-            prepare: plan.prepare,
+            let dataset = DatasetProvenance {
+                imported_layout: FkLayout::CompositeProjectedFk,
+                source_layout: Some(plan.source_layout),
+                source_snapshot: Some(plan.source_snapshot),
+                snapshot_semantics: snapshot_semantics(
+                    plan.source_snapshot,
+                    plan.snapshot_at.as_deref(),
+                ),
+                node_types_imported,
+                edge_types_imported,
+                complete_topology: types_missing.is_empty(),
+                types_missing: types_missing.clone(),
+                knows: KNOWS_NOTE,
+                prepare: plan.prepare,
+            };
+            (
+                "upload".to_string(),
+                source,
+                mappings,
+                Some(plan.files),
+                Some(total_bytes),
+                dataset,
+            )
+        } else {
+            let bucket = args.s3_bucket.clone().unwrap();
+            let prefix = resolve_s3_prefix(
+                args.s3_prefix.as_deref().unwrap_or_default(),
+                args.s3_prefix_exact,
+            )?;
+            let role_arn = args.s3_role_arn.clone().unwrap();
+            let headers = standard_snb_headers(&types)?;
+            let mappings = build_import_mappings(&headers, true)?;
+            eprintln!("Importing in place from the S3 prefix {prefix}/");
+            let source = ImportSource::S3(
+                S3ImportSource::builder()
+                    .bucket(bucket)
+                    .prefix(prefix)
+                    .role_arn(role_arn)
+                    .region(args.s3_region.clone())
+                    .build()?,
+            );
+            let dataset = DatasetProvenance {
+                imported_layout: FkLayout::CompositeProjectedFk,
+                // The bucket is not read by this tool: these describe what the prefix must hold.
+                source_layout: None,
+                source_snapshot: None,
+                snapshot_semantics: if args.s3_prefix_exact {
+                    "the projected CSVs under --s3-prefix, as uploaded; not inspected by this tool"
+                        .to_string()
+                } else {
+                    snapshot_semantics(SnapshotKind::BiInitialSnapshot, None)
+                },
+                node_types_imported,
+                edge_types_imported,
+                complete_topology: types_missing.is_empty(),
+                types_missing: types_missing.clone(),
+                knows: KNOWS_NOTE,
+                prepare: None,
+            };
+            (
+                "s3_source".to_string(),
+                source,
+                mappings,
+                None,
+                None,
+                dataset,
+            )
         };
-        (
-            "upload".to_string(),
-            source,
-            mappings,
-            Some(plan.files),
-            Some(total_bytes),
-            dataset,
-        )
-    } else {
-        let bucket = args.s3_bucket.clone().unwrap();
-        let prefix = resolve_s3_prefix(
-            args.s3_prefix.as_deref().unwrap_or_default(),
-            args.s3_prefix_exact,
-        )?;
-        let role_arn = args.s3_role_arn.clone().unwrap();
-        let headers = standard_snb_headers(&types)?;
-        let mappings = build_import_mappings(&headers, true)?;
-        eprintln!("Importing in place from the S3 prefix {prefix}/");
-        let source = ImportSource::S3(
-            S3ImportSource::builder()
-                .bucket(bucket)
-                .prefix(prefix)
-                .role_arn(role_arn)
-                .region(args.s3_region.clone())
-                .build()?,
-        );
-        let dataset = DatasetProvenance {
-            imported_layout: FkLayout::CompositeProjectedFk,
-            // The bucket is not read by this tool: these describe what the prefix must hold.
-            source_layout: None,
-            source_snapshot: None,
-            snapshot_semantics: if args.s3_prefix_exact {
-                "the projected CSVs under --s3-prefix, as uploaded; not inspected by this tool"
-                    .to_string()
-            } else {
-                snapshot_semantics(SnapshotKind::BiInitialSnapshot, None)
-            },
-            node_types_imported,
-            edge_types_imported,
-            complete_topology: types_missing.is_empty(),
-            types_missing: types_missing.clone(),
-            knows: KNOWS_NOTE,
-            prepare: None,
-        };
-        (
-            "s3_source".to_string(),
-            source,
-            mappings,
-            None,
-            None,
-            dataset,
-        )
-    };
 
     let client = conn.build_client(true, args.upload_concurrency.max(8), 120)?;
     let graph_name = args
@@ -795,15 +796,21 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             phase_transitions.push(PhaseObservation {
                 elapsed_seconds: elapsed,
                 status: job.status.as_str().to_string(),
-                phase: phase_str,
+                phase: phase_str.clone(),
             });
             last_phase_key = phase_key;
         }
+        let counts = job.counts.value();
+        let count =
+            |pick: fn(&leylinedb::ImportCounts) -> Option<&i64>| shown(counts.and_then(pick));
         let line = format!(
-            "status={} phase={:?} counts={:?}",
+            "status={} phase={} rows_read={} rows_refused={} nodes={} edges={}",
             job.status.as_str(),
-            job.phase.value(),
-            job.counts.value()
+            phase_str.as_deref().unwrap_or("n/a"),
+            count(|c| c.rows_read.value()),
+            count(|c| c.rows_refused.value()),
+            count(|c| c.nodes.value()),
+            count(|c| c.edges.value()),
         );
         if line != last_line {
             eprintln!("  {:6.0}s {}", elapsed, line);

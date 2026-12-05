@@ -4,6 +4,16 @@
 //! maximum: with fewer than 20 observations the 95th percentile is the largest
 //! value, so it is left out instead of printed as a second copy of `max`.
 
+/// A value for a progress line, or `n/a` when there is none.
+pub fn shown<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "n/a".to_string(), |v| v.to_string())
+}
+
+/// A number with one decimal for a progress line, or `n/a`.
+pub fn shown_1(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}"))
+}
+
 /// The fewest successful samples for which a 95th percentile is reported.
 pub const MIN_SAMPLES_FOR_P95: usize = 20;
 
@@ -67,6 +77,15 @@ mod tests {
         assert_eq!(p95(&ramp(20)), Some(19.0));
         assert_eq!(p95(&ramp(25)), Some(24.0));
         assert_eq!(p95(&ramp(100)), Some(95.0));
+    }
+
+    #[test]
+    fn absent_values_print_as_not_available() {
+        assert_eq!(shown(Some(12u64)), "12");
+        assert_eq!(shown(Some(true)), "true");
+        assert_eq!(shown::<u64>(None), "n/a");
+        assert_eq!(shown_1(Some(12.345)), "12.3");
+        assert_eq!(shown_1(None), "n/a");
     }
 
     #[test]
