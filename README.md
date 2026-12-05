@@ -14,7 +14,7 @@ Every benchmark runs against the public API (`https://api.leylinedb.com`) with o
 | `sample` | Samples Person, Tag and Forum keys from the whole keyspace, and finds the hottest tags |
 | `matrix` | Runs the 24 query shapes: estimate, `EXPLAIN`, cold trials and warm trials |
 | `ladder` | Runs an open-loop read, synchronous-write, queued-write or mixed load, with a durability audit |
-| `algorithms` | Runs PageRank, WCC, CDLP, BFS and optionally LCC, and verifies what each wrote |
+| `algorithms` | Runs built-in graph algorithms (PageRank, PPR, WCC, CDLP, Louvain, BFS, SSSP, LCC, Triangle Count, SCC, K-Core) and verifies what each wrote |
 | `report` | Merges the ladder files of one multi-worker run; `report homepage` prints one summary row |
 | `connector` | Prints the IAM policies of your organization's S3 import connector |
 
@@ -106,11 +106,12 @@ export LEYLINE_ORGANIZATION_ID="your-org-id"
   --stage-seconds 60 \
   --out results/sf1/ladder-mixed.json
 
-# 8. Run PageRank, WCC, CDLP and BFS on the same graph, and verify each result
+# 8. Run all built-in graph algorithms on the same graph, and verify each result
 ./target/release/leyline-benchmarks algorithms \
   --scale sf1 \
   --graph-id <GRAPH_ID> \
   --keys results/sf1/keys.json \
+  --all-algos \
   --out results/sf1/algorithms.json
 
 # 9. Export the graph to your own bucket

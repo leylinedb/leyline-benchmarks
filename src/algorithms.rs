@@ -18,6 +18,21 @@ use crate::pricing::RateCard;
 use crate::queries::SampledKeys;
 use crate::stats::shown;
 
+/// All built-in graph algorithm workloads supported by this benchmark CLI.
+pub const ALL_ALGORITHMS: &[&str] = &[
+    "pagerank",
+    "ppr",
+    "wcc",
+    "cdlp",
+    "louvain",
+    "bfs",
+    "sssp",
+    "lcc",
+    "triangle_count",
+    "scc",
+    "kcore",
+];
+
 #[derive(Args, Debug)]
 pub struct AlgorithmsArgs {
     /// Graph ID to run algorithms against.
@@ -28,28 +43,33 @@ pub struct AlgorithmsArgs {
     #[arg(long)]
     pub scale: String,
 
-    /// Comma-separated list of algorithms to run: pagerank, wcc, cdlp, bfs, lcc.
+    /// Comma-separated list of algorithms to run:
+    /// pagerank, ppr, wcc, cdlp, louvain, bfs, sssp, lcc, triangle_count, scc, kcore.
     #[arg(long, value_delimiter = ',', default_values_t = vec!["pagerank".to_string(), "wcc".to_string(), "cdlp".to_string(), "bfs".to_string()])]
     pub algos: Vec<String>,
 
-    /// Also run the local clustering coefficient (`lcc`), the costliest of the five.
+    /// Run every built-in algorithm (all 11 workloads across all 10 algorithm families).
+    #[arg(long)]
+    pub all_algos: bool,
+
+    /// Also run the local clustering coefficient (`lcc`).
     #[arg(long)]
     pub include_lcc: bool,
 
-    /// The node key BFS starts from.
-    #[arg(long)]
+    /// The source node key for BFS, SSSP, and Personalized PageRank (`ppr`).
+    #[arg(long, alias = "source")]
     pub bfs_source: Option<String>,
 
-    /// Sampled keys JSON from `sample`: BFS starts from its first Person key.
+    /// Sampled keys JSON from `sample`: BFS, SSSP, and PPR start from its first Person key.
     /// With neither this nor --bfs-source, one Person key is read from the graph.
     #[arg(long)]
     pub keys: Option<PathBuf>,
 
-    /// Rounds for PageRank and CDLP.
+    /// Rounds for PageRank, Personalized PageRank, and CDLP.
     #[arg(long, default_value_t = 10)]
     pub iterations: u64,
 
-    /// PageRank damping factor.
+    /// PageRank and Personalized PageRank damping factor.
     #[arg(long, default_value_t = 0.85)]
     pub damping: f64,
 
@@ -58,13 +78,20 @@ pub struct AlgorithmsArgs {
     #[arg(long, default_value_t = 0.0)]
     pub tolerance: f64,
 
+    /// Edge weight property name for SSSP.
+    #[arg(long, default_value = "weight")]
+    pub sssp_weight_property: String,
+
+    /// Fallback weight used by SSSP when an edge lacks `--sssp-weight-property`.
+    #[arg(long, default_value_t = 1.0)]
+    pub sssp_default_weight: f64,
+
     /// Run over one relationship type only (e.g. `knows`) instead of every edge.
     #[arg(long)]
     pub edge_type: Option<String>,
 
-    /// Treat every edge as undirected. Sent to each algorithm. It changes
-    /// PageRank, CDLP, BFS (which otherwise follows edges forward from its
-    /// source only) and LCC; WCC ignores direction either way.
+    /// Treat every edge as undirected where supported. Sent to each algorithm
+    /// except `scc`, which is defined over directed edges.
     #[arg(long)]
     pub undirected: bool,
 
@@ -95,12 +122,27 @@ pub struct AlgorithmOptions {
     pub tolerance: f64,
     pub edge_type: Option<String>,
     pub undirected: bool,
-    /// The node key BFS starts from.
+    /// The source node key for BFS, SSSP, and Personalized PageRank (`ppr`).
     pub bfs_source: Option<String>,
+    /// Edge weight property name for SSSP.
+    pub sssp_weight_property: String,
+    /// Fallback weight used by SSSP when an edge lacks `sssp_weight_property`.
+    pub sssp_default_weight: Option<f64>,
 }
 
 /// Every level BFS can assign is below this; a node it did not reach holds a larger value.
 pub const BFS_LEVEL_LIMIT: u64 = u32::MAX as u64;
+
+/// Unreachable nodes in SSSP store `f64::MAX`; any reachable path on SNB is far below this bound.
+pub const SSSP_DISTANCE_LIMIT: f64 = 1_000_000_000_000.0;
+
+fn is_valid_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let starts_well = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    starts_well && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 impl AlgorithmOptions {
     fn validate(&self) -> Result<()> {
@@ -113,14 +155,22 @@ impl AlgorithmOptions {
         if !(0.0..1.0).contains(&self.tolerance) {
             bail!("--tolerance must be at least 0 and below 1");
         }
-        if let Some(edge_type) = &self.edge_type {
-            let mut chars = edge_type.chars();
-            let starts_well = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-            if !starts_well || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                bail!("--edge-type '{edge_type}' is not a relationship type name");
-            }
+        if let Some(edge_type) = &self.edge_type
+            && !is_valid_identifier(edge_type)
+        {
+            bail!("--edge-type '{edge_type}' is not a relationship type name");
+        }
+        if !self.sssp_weight_property.is_empty() && !is_valid_identifier(&self.sssp_weight_property)
+        {
+            bail!(
+                "--sssp-weight-property '{}' is not a property name",
+                self.sssp_weight_property
+            );
+        }
+        if let Some(weight) = self.sssp_default_weight
+            && (!weight.is_finite() || weight < 0.0)
+        {
+            bail!("--sssp-default-weight must be a finite non-negative float");
         }
         Ok(())
     }
@@ -152,6 +202,13 @@ pub struct WriteBackCheck {
     pub bfs_source: Option<String>,
     pub bfs_reachable_query: Option<String>,
     pub bfs_reachable_count: Option<u64>,
+    /// For SSSP: the source node and how many nodes received a finite distance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sssp_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sssp_reachable_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sssp_reachable_count: Option<u64>,
     /// Components per node, for WCC.
     pub component_ratio: Option<f64>,
     /// Whether the WCC result is as connected as an SNB graph must be.
@@ -192,13 +249,28 @@ pub struct AlgorithmsReport {
     pub runs: Vec<AlgorithmRunReport>,
 }
 
+fn escape_cypher_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 /// The statement for one algorithm, with every option that changes the amount
 /// of work written out instead of left to a server default.
 pub fn algorithm_query(name: &str, property: &str, opts: &AlgorithmOptions) -> Result<String> {
     opts.validate()?;
     let mut args = vec![format!("writeProperty: '{property}'")];
+    let procedure = if name == "ppr" { "pagerank" } else { name };
     match name {
         "pagerank" => {
+            args.push(format!("iterations: {}", opts.iterations));
+            args.push(format!("damping: {}", cypher_float(opts.damping)));
+            args.push(format!("tolerance: {}", cypher_float(opts.tolerance)));
+        }
+        "ppr" => {
+            let source = opts
+                .bfs_source
+                .as_deref()
+                .context("ppr needs a source node key")?;
+            args.insert(0, format!("source: '{}'", escape_cypher_string(source)));
             args.push(format!("iterations: {}", opts.iterations));
             args.push(format!("damping: {}", cypher_float(opts.damping)));
             args.push(format!("tolerance: {}", cypher_float(opts.tolerance)));
@@ -209,30 +281,53 @@ pub fn algorithm_query(name: &str, property: &str, opts: &AlgorithmOptions) -> R
                 .bfs_source
                 .as_deref()
                 .context("bfs needs a source node key")?;
-            let literal = source.replace('\\', "\\\\").replace('\'', "\\'");
-            args.insert(0, format!("source: '{literal}'"));
+            args.insert(0, format!("source: '{}'", escape_cypher_string(source)));
         }
-        "wcc" | "lcc" => {}
+        "sssp" => {
+            let source = opts
+                .bfs_source
+                .as_deref()
+                .context("sssp needs a source node key")?;
+            if opts.sssp_weight_property.is_empty() {
+                bail!("sssp needs a non-empty --sssp-weight-property");
+            }
+            args.insert(0, format!("source: '{}'", escape_cypher_string(source)));
+            args.push(format!("weightProperty: '{}'", opts.sssp_weight_property));
+            if let Some(default_weight) = opts.sssp_default_weight {
+                args.push(format!("defaultWeight: {}", cypher_float(default_weight)));
+            }
+        }
+        "wcc" | "lcc" | "triangle_count" | "louvain" | "scc" | "kcore" => {}
         other => {
-            bail!("unsupported algorithm '{other}' (supported: pagerank, wcc, cdlp, bfs, lcc)")
+            bail!(
+                "unsupported algorithm '{other}' (supported: {})",
+                ALL_ALGORITHMS.join(", ")
+            )
         }
     }
     if let Some(edge_type) = &opts.edge_type {
         args.push(format!("edgeType: '{edge_type}'"));
     }
-    if opts.undirected {
+    if opts.undirected && name != "scc" {
         args.push("undirected: true".to_string());
     }
-    Ok(format!("CALL {name}({{{}}})", args.join(", ")))
+    Ok(format!("CALL {procedure}({{{}}})", args.join(", ")))
 }
 
 fn property_prefix(name: &str) -> &'static str {
     match name {
         "pagerank" => "bench_pr",
+        "ppr" => "bench_ppr",
         "wcc" => "bench_wcc",
+        "cdlp" => "bench_cdlp",
+        "louvain" => "bench_louvain",
         "bfs" => "bench_bfs",
+        "sssp" => "bench_sssp",
         "lcc" => "bench_lcc",
-        _ => "bench_cdlp",
+        "triangle_count" => "bench_tri",
+        "scc" => "bench_scc",
+        "kcore" => "bench_kcore",
+        _ => "bench_algo",
     }
 }
 
@@ -247,14 +342,33 @@ pub fn bfs_reachable_query(property: &str) -> String {
     )
 }
 
+/// Counts the nodes SSSP gave a finite distance to, which are the ones it reached.
+pub fn sssp_reachable_query(property: &str) -> String {
+    format!(
+        "MATCH (n) WHERE n.{property} >= 0.0 AND n.{property} < {} RETURN count(n)",
+        cypher_float(SSSP_DISTANCE_LIMIT)
+    )
+}
+
 /// What is wrong with a BFS result, if anything.
 pub fn bfs_problems(reachable: Option<u64>) -> Vec<String> {
+    reachability_problems("BFS", reachable)
+}
+
+/// What is wrong with an SSSP result, if anything.
+pub fn sssp_problems(reachable: Option<u64>) -> Vec<String> {
+    reachability_problems("SSSP", reachable)
+}
+
+fn reachability_problems(label: &str, reachable: Option<u64>) -> Vec<String> {
     match reachable {
-        None => vec!["the number of nodes BFS reached could not be read".to_string()],
-        Some(0) => vec!["BFS reached no node, not even its source".to_string()],
-        Some(1) => vec![
-            "BFS reached only its source: no edge leaves it in the direction searched".to_string(),
-        ],
+        None => vec![format!(
+            "the number of nodes {label} reached could not be read"
+        )],
+        Some(0) => vec![format!("{label} reached no node, not even its source")],
+        Some(1) => vec![format!(
+            "{label} reached only its source: no edge leaves it in the direction searched"
+        )],
         Some(_) => Vec::new(),
     }
 }
@@ -466,7 +580,11 @@ async fn read_back(
 }
 
 pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Result<()> {
-    let mut algos = args.algos.clone();
+    let mut algos = if args.all_algos {
+        ALL_ALGORITHMS.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        args.algos.clone()
+    };
     if args.include_lcc && !algos.iter().any(|a| a == "lcc") {
         algos.push("lcc".to_string());
     }
@@ -474,7 +592,10 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
     let org = conn.organization_id.as_str();
     let graph = args.graph_id.as_str();
 
-    let bfs_source = if !algos.iter().any(|a| a == "bfs") {
+    let needs_source = algos
+        .iter()
+        .any(|a| matches!(a.as_str(), "bfs" | "sssp" | "ppr"));
+    let bfs_source = if !needs_source {
         None
     } else if let Some(key) = &args.bfs_source {
         Some(key.clone())
@@ -498,10 +619,10 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                     .build()?,
             )
             .await
-            .map_err(|err| call_failed("reading a Person key for the BFS source", &err))?;
+            .map_err(|err| call_failed("reading a Person key for the algorithm source", &err))?;
         match out.rows.first().and_then(|row| row.first()) {
             Some(Some(ResultValue::String(key))) => Some(key.clone()),
-            _ => bail!("the graph holds no Person node to start BFS from; pass --bfs-source"),
+            _ => bail!("the graph holds no Person node to start from; pass --source"),
         }
     };
 
@@ -512,6 +633,8 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
         edge_type: args.edge_type.clone(),
         undirected: args.undirected,
         bfs_source,
+        sssp_weight_property: args.sssp_weight_property.clone(),
+        sssp_default_weight: Some(args.sssp_default_weight),
     };
     let run_tag = Utc::now().timestamp().to_string();
     // Refuse a bad algorithm name or option before any job is paid for.
@@ -610,6 +733,22 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                 } else {
                     (None, None)
                 };
+                let (sssp_query, sssp_reachable) = if algo == "sssp" {
+                    let query = sssp_reachable_query(&result.property);
+                    let reached = read_back(
+                        &client,
+                        org,
+                        graph,
+                        &query,
+                        result.generation,
+                        Duration::from_secs(args.timeout_seconds),
+                    )
+                    .await;
+                    problems.extend(sssp_problems(reached.count));
+                    (Some(query), reached.count)
+                } else {
+                    (None, None)
+                };
                 let connectivity = connectivity_of(
                     &algo,
                     opts.edge_type.as_deref(),
@@ -633,6 +772,9 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                     bfs_source: opts.bfs_source.clone().filter(|_| algo == "bfs"),
                     bfs_reachable_query: bfs_query,
                     bfs_reachable_count: bfs_reachable,
+                    sssp_source: opts.bfs_source.clone().filter(|_| algo == "sssp"),
+                    sssp_reachable_query: sssp_query,
+                    sssp_reachable_count: sssp_reachable,
                     component_ratio: connectivity.component_ratio,
                     connected: connectivity.connected,
                     verified: problems.is_empty(),
@@ -728,6 +870,8 @@ mod tests {
             edge_type: None,
             undirected: false,
             bfs_source: None,
+            sssp_weight_property: "weight".to_string(),
+            sssp_default_weight: Some(1.0),
         }
     }
 
@@ -819,8 +963,69 @@ mod tests {
     }
 
     #[test]
+    fn all_ten_algorithm_families_emit_valid_statements() {
+        let from = AlgorithmOptions {
+            bfs_source: Some("Person:933".to_string()),
+            ..opts()
+        };
+        assert_eq!(
+            algorithm_query("ppr", "bench_ppr_1", &from).unwrap(),
+            "CALL pagerank({source: 'Person:933', writeProperty: 'bench_ppr_1', iterations: 10, damping: 0.85, tolerance: 0.0})"
+        );
+        assert_eq!(
+            algorithm_query("louvain", "bench_louvain_1", &from).unwrap(),
+            "CALL louvain({writeProperty: 'bench_louvain_1'})"
+        );
+        assert_eq!(
+            algorithm_query("sssp", "bench_sssp_1", &from).unwrap(),
+            "CALL sssp({source: 'Person:933', writeProperty: 'bench_sssp_1', weightProperty: 'weight', defaultWeight: 1.0})"
+        );
+        assert_eq!(
+            algorithm_query("triangle_count", "bench_tri_1", &from).unwrap(),
+            "CALL triangle_count({writeProperty: 'bench_tri_1'})"
+        );
+        assert_eq!(
+            algorithm_query("scc", "bench_scc_1", &from).unwrap(),
+            "CALL scc({writeProperty: 'bench_scc_1'})"
+        );
+        assert_eq!(
+            algorithm_query("kcore", "bench_kcore_1", &from).unwrap(),
+            "CALL kcore({writeProperty: 'bench_kcore_1'})"
+        );
+        // SCC is directed by definition and omits `undirected: true` even when --undirected is set.
+        let undirected = AlgorithmOptions {
+            undirected: true,
+            ..from.clone()
+        };
+        assert_eq!(
+            algorithm_query("scc", "bench_scc_1", &undirected).unwrap(),
+            "CALL scc({writeProperty: 'bench_scc_1'})"
+        );
+        assert_eq!(
+            algorithm_query("kcore", "bench_kcore_1", &undirected).unwrap(),
+            "CALL kcore({writeProperty: 'bench_kcore_1', undirected: true})"
+        );
+        // Source-dependent algorithms fail before dispatch if no source is provided.
+        assert!(algorithm_query("ppr", "p", &opts()).is_err());
+        assert!(algorithm_query("sssp", "s", &opts()).is_err());
+        // SSSP reachability check checks finite non-negative distances.
+        assert_eq!(
+            sssp_reachable_query("bench_sssp_1"),
+            "MATCH (n) WHERE n.bench_sssp_1 >= 0.0 AND n.bench_sssp_1 < 1000000000000.0 RETURN count(n)"
+        );
+        assert!(sssp_problems(Some(500)).is_empty());
+        assert!(sssp_problems(Some(1))[0].contains("SSSP reached only its source"));
+        assert_eq!(property_prefix("ppr"), "bench_ppr");
+        assert_eq!(property_prefix("louvain"), "bench_louvain");
+        assert_eq!(property_prefix("sssp"), "bench_sssp");
+        assert_eq!(property_prefix("triangle_count"), "bench_tri");
+        assert_eq!(property_prefix("scc"), "bench_scc");
+        assert_eq!(property_prefix("kcore"), "bench_kcore");
+    }
+
+    #[test]
     fn bad_options_are_refused_before_a_job_is_submitted() {
-        assert!(algorithm_query("louvain", "p", &opts()).is_err());
+        assert!(algorithm_query("betweenness", "p", &opts()).is_err());
         for bad in [
             AlgorithmOptions {
                 iterations: 0,
@@ -850,9 +1055,27 @@ mod tests {
                 edge_type: Some(String::new()),
                 ..opts()
             },
+            AlgorithmOptions {
+                sssp_weight_property: "weight'}) //".to_string(),
+                ..opts()
+            },
+            AlgorithmOptions {
+                sssp_default_weight: Some(-1.0),
+                ..opts()
+            },
+            AlgorithmOptions {
+                sssp_default_weight: Some(f64::INFINITY),
+                ..opts()
+            },
         ] {
             assert!(algorithm_query("pagerank", "p", &bad).is_err(), "{bad:?}");
         }
+        let no_weight_prop = AlgorithmOptions {
+            bfs_source: Some("Person:933".to_string()),
+            sssp_weight_property: String::new(),
+            ..opts()
+        };
+        assert!(algorithm_query("sssp", "s", &no_weight_prop).is_err());
     }
 
     #[test]
