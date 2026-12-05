@@ -1,5 +1,7 @@
 /target
 /data
+# Benchmark outputs, logs and scratch reports are never committed.
+/results
 *.env
 .env*
 !*.example

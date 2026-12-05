@@ -1,18 +1,27 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::Args;
+use clap::{ArgAction, Args};
 use leylinedb::{
-    EstimateQueryInput, ExecuteQueryInput, GraphReadView, LeylineClient, QueryExecutionMode,
+    CreateIndexInput, EstimateQueryInput, ExecuteQueryInput, GetIndexInput, GraphReadView,
+    IndexStatus, IndexType, LeylineClient, ListIndexesInput, QueryExecutionMode,
+    QueryPaginationMode, QueryParameters,
 };
 use serde::Serialize;
 
-use crate::client::{ConnectionConfig, classify_error};
+use crate::client::{ConnectionConfig, ErrorDetail, call_failed, describe_error};
 use crate::import::write_json_file;
-use crate::queries::{QueryCase, SampledKeys, build_matrix_cases, str_param};
+use crate::jobs::{JobOutcome, inline_parameters, run_query_job};
+use crate::meta::RunMetadata;
+use crate::pricing::{self, RateCard};
+use crate::queries::{
+    BENCH_INDEX_ID, BENCH_INDEX_LABEL, BENCH_INDEX_PROPERTY, KeyMode, MATRIX_SHAPE_COUNT,
+    QueryCase, SampledKeys, build_matrix_cases, str_param,
+};
+use crate::stats::{self, shown, shown_1};
 
 #[derive(Args, Debug)]
 pub struct MatrixArgs {
@@ -20,47 +29,116 @@ pub struct MatrixArgs {
     #[arg(long)]
     pub keys: PathBuf,
 
-    /// Number of cold rounds (each round sleeps `--idle-minutes` before running all shapes).
+    /// Number of cold rounds. Each round sleeps `--idle-minutes`, and only the
+    /// first request after the sleep is a cold sample.
     #[arg(long, default_value_t = 0)]
     pub cold_rounds: usize,
 
-    /// Idle wait in minutes before each cold round (recommended: 20 for true cold Lambda + cache).
+    /// Idle wait in minutes before each cold round (recommended: 20).
     #[arg(long, default_value_t = 20)]
     pub idle_minutes: u64,
 
-    /// Number of warm trials per query shape.
-    #[arg(long, default_value_t = 5)]
+    /// Measure one shape cold, alone: each cold round runs only this shape, so
+    /// every one of its cold samples has its own idle window. Without it, each
+    /// round starts with a different shape and runs the rest after it as
+    /// post-idle samples, which are not reported as cold.
+    #[arg(long)]
+    pub cold_shape: Option<String>,
+
+    /// Number of warm trials per query shape. Below 20, no p95 is reported.
+    #[arg(long, default_value_t = 25)]
     pub warm_trials: usize,
+
+    /// `rotate` reads a different sampled key on every trial (a working set);
+    /// `hot` repeats one key (a single cached key).
+    #[arg(long, value_enum, default_value_t = KeyMode::Rotate)]
+    pub key_mode: KeyMode,
+
+    /// When an interactive read is refused (time limit, result or row limit),
+    /// run the same statement as a query job and report its latency and read units.
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
+    pub fallback_job: bool,
+
+    /// Seconds to wait for a fallback query job.
+    #[arg(long, default_value_t = 900)]
+    pub fallback_timeout_seconds: u64,
+
+    /// Create the `Person(creationDate)` sorted index the two index shapes
+    /// need, and wait for it. Without it they run only if the index exists.
+    #[arg(long)]
+    pub ensure_index: bool,
+
+    /// Seconds to wait for `--ensure-index` to finish building.
+    #[arg(long, default_value_t = 3600)]
+    pub index_timeout_seconds: u64,
+
+    /// Run only these shapes (comma-separated names).
+    #[arg(long, value_delimiter = ',')]
+    pub shapes: Vec<String>,
 
     /// Path to write the matrix JSON report.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TrialSample {
+    /// The sampled key this trial read, when the shape takes one.
+    pub key: Option<String>,
     pub client_ms: f64,
     pub server_exec_ms: Option<f64>,
     pub server_open_ms: Option<f64>,
+    /// The service's own statement of whether it opened the graph cold.
     pub cold_flag: Option<bool>,
     pub read_units: Option<u64>,
     pub rows: usize,
     pub read_back_ms: Option<f64>,
     pub read_back_ok: Option<bool>,
-    pub error: Option<String>,
+    /// For the keyset shape: the latency and row count of the second page.
+    pub next_page_ms: Option<f64>,
+    pub next_page_rows: Option<usize>,
+    pub error: Option<ErrorDetail>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct LatencySummary {
+    /// All trials, failed ones included.
     pub samples: usize,
+    /// Trials that succeeded; the latency figures below describe only these.
+    pub ok: usize,
     pub errors: usize,
+    pub distinct_keys: usize,
     pub min_ms: Option<f64>,
     pub p50_ms: Option<f64>,
+    /// Absent below 20 successful trials, where it would equal `max_ms`.
     pub p95_ms: Option<f64>,
     pub max_ms: Option<f64>,
+    pub mean_ms: Option<f64>,
+    pub stddev_ms: Option<f64>,
+    /// Latency of failed trials: a refusal after 30 s is not a fast query.
+    pub error_p50_ms: Option<f64>,
+    pub error_max_ms: Option<f64>,
     pub server_open_p50_ms: Option<f64>,
     pub server_exec_p50_ms: Option<f64>,
     pub read_units_median: Option<u64>,
+    pub cold_flag_true: usize,
+    pub cold_flag_false: usize,
+    pub cold_flag_absent: usize,
+}
+
+/// What the cold rounds of one shape did and did not show.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct ColdAccounting {
+    /// Trials that were the first request after an idle window.
+    pub first_after_idle: usize,
+    /// Of those, the ones the service reported as a cold open. Only these are
+    /// summarised as cold.
+    pub verified_cold: usize,
+    pub reported_warm: usize,
+    pub flag_absent: usize,
+    pub errors: usize,
+    /// Trials that ran later in an idle window, behind another shape.
+    pub post_idle: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -69,76 +147,154 @@ pub struct QueryShapeReport {
     pub category: String,
     pub description: String,
     pub cypher: String,
+    /// Why the shape did not run, when it did not.
+    pub skipped: Option<String>,
     pub estimated_read_units: Option<u64>,
     pub execution_class: Option<String>,
     pub explain_rows: Vec<String>,
+    pub cold: ColdAccounting,
+    /// Summary of the verified cold trials only.
     pub cold_summary: Option<LatencySummary>,
+    /// Summary of trials that followed another shape inside an idle window. Not cold.
+    pub post_idle_summary: Option<LatencySummary>,
     pub warm_summary: LatencySummary,
+    /// List price of a million warm requests: the request charge plus the median read units.
+    pub estimated_customer_usd_per_million_requests: Option<f64>,
+    /// The same statement as a query job, when the interactive read was refused.
+    pub fallback_job: Option<JobOutcome>,
     pub cold_trials: Vec<TrialSample>,
+    pub post_idle_trials: Vec<TrialSample>,
     pub warm_trials: Vec<TrialSample>,
 }
 
 #[derive(Serialize)]
 pub struct MatrixReport {
+    pub run: RunMetadata,
     pub recorded_at_utc: String,
     pub endpoint: String,
     pub graph_id: String,
     pub scale: String,
     pub cold_rounds: usize,
     pub idle_minutes: u64,
+    pub cold_shape: Option<String>,
     pub warm_trials: usize,
+    pub key_mode: KeyMode,
+    pub min_samples_for_p95: usize,
+    pub shape_count: usize,
+    /// Whether the index the two index shapes need was ready.
+    pub index_ready: bool,
+    pub rate_card: RateCard,
     pub shapes: Vec<QueryShapeReport>,
 }
 
-fn percentile_f64(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    Some(sorted[idx.min(sorted.len() - 1)])
+fn sorted(mut values: Vec<f64>) -> Vec<f64> {
+    values.sort_by(f64::total_cmp);
+    values
 }
 
-fn summarize(trials: &[TrialSample]) -> LatencySummary {
-    let mut client: Vec<f64> = trials
-        .iter()
-        .filter(|t| t.error.is_none())
-        .map(|t| t.client_ms)
-        .collect();
-    client.sort_by(f64::total_cmp);
-
-    let mut open: Vec<f64> = trials
-        .iter()
-        .filter(|t| t.error.is_none())
-        .filter_map(|t| t.server_open_ms)
-        .collect();
-    open.sort_by(f64::total_cmp);
-
-    let mut exec: Vec<f64> = trials
-        .iter()
-        .filter(|t| t.error.is_none())
-        .filter_map(|t| t.server_exec_ms)
-        .collect();
-    exec.sort_by(f64::total_cmp);
-
-    let mut ru: Vec<u64> = trials
-        .iter()
-        .filter(|t| t.error.is_none())
-        .filter_map(|t| t.read_units)
-        .collect();
+pub fn summarize(trials: &[TrialSample]) -> LatencySummary {
+    let ok: Vec<&TrialSample> = trials.iter().filter(|t| t.error.is_none()).collect();
+    let client = sorted(ok.iter().map(|t| t.client_ms).collect());
+    let failed = sorted(
+        trials
+            .iter()
+            .filter(|t| t.error.is_some())
+            .map(|t| t.client_ms)
+            .collect(),
+    );
+    let open = sorted(ok.iter().filter_map(|t| t.server_open_ms).collect());
+    let exec = sorted(ok.iter().filter_map(|t| t.server_exec_ms).collect());
+    let mut ru: Vec<u64> = ok.iter().filter_map(|t| t.read_units).collect();
     ru.sort_unstable();
-
-    let errors = trials.iter().filter(|t| t.error.is_some()).count();
+    let keys: BTreeSet<&str> = trials.iter().filter_map(|t| t.key.as_deref()).collect();
+    let flags = |want: Option<bool>| ok.iter().filter(|t| t.cold_flag == want).count();
 
     LatencySummary {
         samples: trials.len(),
-        errors,
+        ok: ok.len(),
+        errors: trials.len() - ok.len(),
+        distinct_keys: keys.len(),
         min_ms: client.first().copied(),
-        p50_ms: percentile_f64(&client, 0.50),
-        p95_ms: percentile_f64(&client, 0.95),
+        p50_ms: stats::percentile(&client, 0.50),
+        p95_ms: stats::p95(&client),
         max_ms: client.last().copied(),
-        server_open_p50_ms: percentile_f64(&open, 0.50),
-        server_exec_p50_ms: percentile_f64(&exec, 0.50),
-        read_units_median: ru.get(ru.len() / 2).copied(),
+        mean_ms: stats::mean(&client),
+        stddev_ms: stats::stddev(&client),
+        error_p50_ms: stats::percentile(&failed, 0.50),
+        error_max_ms: failed.last().copied(),
+        server_open_p50_ms: stats::percentile(&open, 0.50),
+        server_exec_p50_ms: stats::percentile(&exec, 0.50),
+        read_units_median: ru.get(ru.len().saturating_sub(1) / 2).copied(),
+        cold_flag_true: flags(Some(true)),
+        cold_flag_false: flags(Some(false)),
+        cold_flag_absent: flags(None),
+    }
+}
+
+/// Split the first-after-idle trials of a shape into verified cold and not.
+pub fn cold_accounting(
+    first_after_idle: &[TrialSample],
+    post_idle: &[TrialSample],
+) -> (ColdAccounting, Vec<TrialSample>) {
+    let mut acc = ColdAccounting {
+        first_after_idle: first_after_idle.len(),
+        post_idle: post_idle.len(),
+        ..ColdAccounting::default()
+    };
+    let mut verified = Vec::new();
+    for trial in first_after_idle {
+        if trial.error.is_some() {
+            acc.errors += 1;
+            continue;
+        }
+        match trial.cold_flag {
+            Some(true) => {
+                acc.verified_cold += 1;
+                verified.push(trial.clone());
+            }
+            Some(false) => acc.reported_warm += 1,
+            None => acc.flag_absent += 1,
+        }
+    }
+    (acc, verified)
+}
+
+/// The order shapes run in after one idle window. With `only`, that shape
+/// alone; otherwise every shape, starting one further along each round so each
+/// takes its turn as the first, and only, cold request.
+pub fn cold_round_order(shape_count: usize, round: usize, only: Option<usize>) -> Vec<usize> {
+    match only {
+        Some(index) => vec![index],
+        None if shape_count == 0 => Vec::new(),
+        None => (0..shape_count)
+            .map(|i| (round + i) % shape_count)
+            .collect(),
+    }
+}
+
+/// Whether an error means the statement could not finish as an interactive
+/// query, as opposed to being malformed or unauthorised.
+pub fn is_interactive_refusal(detail: &ErrorDetail) -> bool {
+    match detail.status {
+        Some(400) => matches!(
+            detail.reason.as_deref(),
+            Some("queryTimeout" | "responseTooLarge" | "rowLimitExceeded" | "other")
+        ),
+        Some(408 | 504) => true,
+        Some(_) => false,
+        None => matches!(
+            detail.label.as_str(),
+            "transport_timeout" | "client_deadline"
+        ),
+    }
+}
+
+fn failed_trial(key: Option<String>, client_ms: f64, error: ErrorDetail) -> TrialSample {
+    TrialSample {
+        key,
+        client_ms,
+        error: Some(error),
+        ..TrialSample::default()
     }
 }
 
@@ -147,9 +303,10 @@ async fn run_one_trial(
     org_id: &str,
     graph_id: &str,
     case: &QueryCase,
+    mut params: QueryParameters,
+    key: Option<String>,
     trial_tag: &str,
 ) -> TrialSample {
-    let mut params = case.params.clone();
     let probe_key = if case.is_write {
         let k = format!("BenchProbe:{trial_tag}");
         params.insert("key".to_string(), str_param(k.clone()));
@@ -159,99 +316,187 @@ async fn run_one_trial(
         None
     };
 
-    let mut builder = ExecuteQueryInput::builder()
-        .organization_id(org_id.to_string())
-        .graph_id(graph_id.to_string())
-        .query(case.cypher.to_string())
-        .execution_mode(QueryExecutionMode::Synchronous);
-
-    if !params.is_empty() {
-        builder = builder.parameters(params);
-    }
-
-    let input = match builder.build() {
-        Ok(i) => i,
-        Err(e) => {
-            return TrialSample {
-                client_ms: 0.0,
-                server_exec_ms: None,
-                server_open_ms: None,
-                cold_flag: None,
-                read_units: None,
-                rows: 0,
-                read_back_ms: None,
-                read_back_ok: None,
-                error: Some(format!("build_error: {e}")),
-            };
+    let build = |next_token: Option<String>| {
+        let mut builder = ExecuteQueryInput::builder()
+            .organization_id(org_id.to_string())
+            .graph_id(graph_id.to_string())
+            .query(case.cypher.to_string())
+            .execution_mode(QueryExecutionMode::Synchronous);
+        if !params.is_empty() {
+            builder = builder.parameters(params.clone());
         }
+        if case.keyset {
+            builder = builder
+                .pagination_mode(QueryPaginationMode::Keyset)
+                .page_size(100);
+        }
+        if let Some(token) = next_token {
+            builder = builder.next_token(token);
+        }
+        builder.build()
+    };
+    let invalid = |e: leylinedb::BuildError| ErrorDetail {
+        label: "invalid_request".to_string(),
+        message: Some(e.to_string()),
+        ..ErrorDetail::default()
+    };
+
+    let input = match build(None) {
+        Ok(i) => i,
+        Err(e) => return failed_trial(key, 0.0, invalid(e)),
     };
 
     let started = Instant::now();
-    match client.execute_query(input).await {
-        Ok(out) => {
-            let client_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let stats = out.stats.value();
-            let server_exec_ms = stats.map(|s| s.execution_time_microseconds as f64 / 1000.0);
-            let server_open_ms = stats
-                .and_then(|s| s.graph_open_time_microseconds.value().copied())
-                .map(|us| us as f64 / 1000.0);
-            let cold_flag = stats.and_then(|s| s.cold.value().copied());
-            let read_units = stats.map(|s| s.read_units as u64);
-            let rows = out.rows.len();
-
-            // For write trials, verify read-your-writes at the committed generation.
-            let (read_back_ms, read_back_ok) = if let Some(pk) = probe_key {
-                let mut rb_params = BTreeMap::new();
-                rb_params.insert("key".to_string(), str_param(pk));
-                let mut rb = ExecuteQueryInput::builder()
-                    .organization_id(org_id.to_string())
-                    .graph_id(graph_id.to_string())
-                    .query("MATCH (b:BenchProbe {key: $key}) RETURN b.key".to_string())
-                    .parameters(rb_params);
-                if let Some(generation) = out.generation.value().copied() {
-                    rb = rb.read_view(GraphReadView::AtLeastGeneration(generation));
-                }
-                let rb_start = Instant::now();
-                match rb.build() {
-                    Ok(rb_in) => match client.execute_query(rb_in).await {
-                        Ok(rb_out) => (
-                            Some(rb_start.elapsed().as_secs_f64() * 1000.0),
-                            Some(rb_out.rows.len() == 1),
-                        ),
-                        Err(_) => (Some(rb_start.elapsed().as_secs_f64() * 1000.0), Some(false)),
-                    },
-                    Err(_) => (None, Some(false)),
-                }
-            } else {
-                (None, None)
-            };
-
-            TrialSample {
-                client_ms,
-                server_exec_ms,
-                server_open_ms,
-                cold_flag,
-                read_units,
-                rows,
-                read_back_ms,
-                read_back_ok,
-                error: None,
-            }
-        }
+    let out = match client.execute_query(input).await {
+        Ok(out) => out,
         Err(err) => {
             let client_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let (_, label) = classify_error(&err);
-            TrialSample {
-                client_ms,
-                server_exec_ms: None,
-                server_open_ms: None,
-                cold_flag: None,
-                read_units: None,
-                rows: 0,
-                read_back_ms: None,
-                read_back_ok: None,
-                error: Some(format!("{label}: {err}")),
+            return failed_trial(key, client_ms, describe_error(&err));
+        }
+    };
+    let client_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let stats = out.stats.value();
+    let mut sample = TrialSample {
+        key,
+        client_ms,
+        server_exec_ms: stats.map(|s| s.execution_time_microseconds as f64 / 1000.0),
+        server_open_ms: stats
+            .and_then(|s| s.graph_open_time_microseconds.value().copied())
+            .map(|us| us as f64 / 1000.0),
+        cold_flag: stats.and_then(|s| s.cold.value().copied()),
+        read_units: stats.map(|s| s.read_units.max(0) as u64),
+        rows: out.rows.len(),
+        ..TrialSample::default()
+    };
+
+    // For write trials, verify read-your-writes at the committed generation.
+    if let Some(pk) = probe_key {
+        let mut rb = ExecuteQueryInput::builder()
+            .organization_id(org_id.to_string())
+            .graph_id(graph_id.to_string())
+            .query("MATCH (b:BenchProbe {key: $key}) RETURN b.key".to_string())
+            .parameters(crate::queries::params_one("key", str_param(pk)));
+        if let Some(generation) = out.generation.value().copied() {
+            rb = rb.read_view(GraphReadView::AtLeastGeneration(generation));
+        }
+        let rb_start = Instant::now();
+        let ok = match rb.build() {
+            Ok(rb_in) => match client.execute_query(rb_in).await {
+                Ok(rb_out) => rb_out.rows.len() == 1,
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        sample.read_back_ms = Some(rb_start.elapsed().as_secs_f64() * 1000.0);
+        sample.read_back_ok = Some(ok);
+    }
+
+    // For the keyset shape, follow the cursor to the second page.
+    if case.keyset
+        && let Some(token) = out.next_token.value().cloned()
+    {
+        match build(Some(token)) {
+            Ok(next_in) => {
+                let next_start = Instant::now();
+                match client.execute_query(next_in).await {
+                    Ok(next_out) => {
+                        sample.next_page_ms = Some(next_start.elapsed().as_secs_f64() * 1000.0);
+                        sample.next_page_rows = Some(next_out.rows.len());
+                    }
+                    Err(err) => sample.error = Some(describe_error(&err)),
+                }
             }
+            Err(e) => sample.error = Some(invalid(e)),
+        }
+    }
+    sample
+}
+
+/// Whether a ready sorted `Person(creationDate)` index exists.
+async fn bench_index_ready(client: &LeylineClient, org_id: &str, graph_id: &str) -> Result<bool> {
+    let mut next_token: Option<String> = None;
+    loop {
+        let mut builder = ListIndexesInput::builder()
+            .organization_id(org_id.to_string())
+            .graph_id(graph_id.to_string());
+        if let Some(token) = next_token.take() {
+            builder = builder.next_token(token);
+        }
+        let page = client
+            .list_indexes(builder.build()?)
+            .await
+            .map_err(|err| call_failed("list_indexes", &err))?;
+        let found = page.indexes.iter().any(|index| {
+            index.index_type == IndexType::Sorted
+                && index.property == BENCH_INDEX_PROPERTY
+                && index.label.value().map(String::as_str) == Some(BENCH_INDEX_LABEL)
+                && index.order.value().is_none()
+                && index.status == IndexStatus::Ready
+        });
+        if found {
+            return Ok(true);
+        }
+        match page.next_token.value() {
+            Some(token) if !token.is_empty() => next_token = Some(token.clone()),
+            _ => return Ok(false),
+        }
+    }
+}
+
+async fn ensure_bench_index(
+    client: &LeylineClient,
+    org_id: &str,
+    graph_id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    if bench_index_ready(client, org_id, graph_id).await? {
+        return Ok(());
+    }
+    eprintln!(
+        "Creating sorted index {BENCH_INDEX_ID} on {BENCH_INDEX_LABEL}({BENCH_INDEX_PROPERTY})..."
+    );
+    let created = client
+        .create_index(
+            CreateIndexInput::builder()
+                .organization_id(org_id.to_string())
+                .graph_id(graph_id.to_string())
+                .index_id(BENCH_INDEX_ID.to_string())
+                .index_type(IndexType::Sorted)
+                .property(BENCH_INDEX_PROPERTY.to_string())
+                .label(BENCH_INDEX_LABEL.to_string())
+                .build()?,
+        )
+        .await;
+    if let Err(err) = created {
+        let detail = describe_error(&err);
+        // A conflict means an index of this name or shape is already being built.
+        if detail.status != Some(409) {
+            bail!("create_index failed: {detail}");
+        }
+    }
+    let started = Instant::now();
+    loop {
+        let index = client
+            .get_index(
+                GetIndexInput::builder()
+                    .organization_id(org_id.to_string())
+                    .graph_id(graph_id.to_string())
+                    .index_id(BENCH_INDEX_ID.to_string())
+                    .build()?,
+            )
+            .await
+            .map_err(|err| call_failed("get_index", &err))?
+            .index;
+        match index.status {
+            IndexStatus::Ready => return Ok(()),
+            IndexStatus::Creating if started.elapsed() < timeout => {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            other => bail!(
+                "index {BENCH_INDEX_ID} is {} after {:.0}s",
+                other.as_str(),
+                started.elapsed().as_secs_f64()
+            ),
         }
     }
 }
@@ -261,41 +506,97 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
         .with_context(|| format!("failed to read {}", args.keys.display()))?;
     let keys: SampledKeys = serde_json::from_str(&raw)?;
     let run_tag = format!("m{}", Utc::now().timestamp());
-    let cases = build_matrix_cases(&keys, &run_tag);
+    let cases = build_matrix_cases(&keys);
+    debug_assert_eq!(cases.len(), MATRIX_SHAPE_COUNT);
+    let org = conn.organization_id.as_str();
+    let graph = keys.graph_id.as_str();
+
+    for name in args.shapes.iter().chain(args.cold_shape.iter()) {
+        if !cases.iter().any(|c| c.name == name) {
+            let known: Vec<&str> = cases.iter().map(|c| c.name).collect();
+            bail!("unknown shape '{name}'; shapes are {}", known.join(", "));
+        }
+    }
+    let cold_only = args
+        .cold_shape
+        .as_ref()
+        .and_then(|name| cases.iter().position(|c| c.name == name));
 
     let client = conn.build_client(false, 8, 60)?;
+    let setup_client = conn.build_client(true, 4, 60)?;
+
+    if args.ensure_index {
+        ensure_bench_index(
+            &setup_client,
+            org,
+            graph,
+            Duration::from_secs(args.index_timeout_seconds),
+        )
+        .await?;
+    }
+    let index_ready = match bench_index_ready(&setup_client, org, graph).await {
+        Ok(ready) => ready,
+        Err(err) => {
+            eprintln!("Could not list indexes ({err:#}); index shapes are skipped");
+            false
+        }
+    };
+
+    let skip_reason = |case: &QueryCase| -> Option<String> {
+        if !args.shapes.is_empty() && !args.shapes.iter().any(|s| s == case.name) {
+            Some("not selected by --shapes".to_string())
+        } else if case.requires_index && !index_ready {
+            Some(format!(
+                "needs a ready sorted index on {BENCH_INDEX_LABEL}({BENCH_INDEX_PROPERTY}); pass --ensure-index"
+            ))
+        } else {
+            None
+        }
+    };
+    let skipped: Vec<Option<String>> = cases.iter().map(skip_reason).collect();
+    if let Some(index) = cold_only
+        && let Some(reason) = &skipped[index]
+    {
+        bail!("--cold-shape {} cannot run: {reason}", cases[index].name);
+    }
 
     // 1. Collect EXPLAIN + EstimateQuery for read shapes before timed trials.
     let mut estimates: Vec<(Option<u64>, Option<String>, Vec<String>)> = Vec::new();
-    for case in &cases {
-        if case.is_write {
+    for (idx, case) in cases.iter().enumerate() {
+        if case.is_write || skipped[idx].is_some() {
             estimates.push((None, None, Vec::new()));
             continue;
         }
+        let (params, _) = case.params_for(&keys, 0, args.key_mode);
         let mut est_builder = EstimateQueryInput::builder()
-            .organization_id(conn.organization_id.clone())
-            .graph_id(keys.graph_id.clone())
+            .organization_id(org.to_string())
+            .graph_id(graph.to_string())
             .query(case.cypher.to_string());
-        if !case.params.is_empty() {
-            est_builder = est_builder.parameters(case.params.clone());
+        if !params.is_empty() {
+            est_builder = est_builder.parameters(params.clone());
         }
         let (est_ru, exec_class) = match client.estimate_query(est_builder.build()?).await {
             Ok(out) => (
-                Some(out.estimated_read_units as u64),
-                Some(format!("{:?}", out.execution_class)),
+                Some(out.estimated_read_units.max(0) as u64),
+                Some(out.execution_class.as_str().to_string()),
             ),
-            Err(e) => {
-                eprintln!("  estimate_query({}) warning: {e}", case.name);
+            Err(err) => {
+                let detail = describe_error(&err);
+                eprintln!(
+                    "  estimate_query({}) warning: {}",
+                    case.name,
+                    detail.count_key()
+                );
                 (None, None)
             }
         };
 
         let mut exp_builder = ExecuteQueryInput::builder()
-            .organization_id(conn.organization_id.clone())
-            .graph_id(keys.graph_id.clone())
+            .organization_id(org.to_string())
+            .graph_id(graph.to_string())
             .query(format!("EXPLAIN {}", case.cypher));
-        if !case.params.is_empty() {
-            exp_builder = exp_builder.parameters(case.params.clone());
+        if !params.is_empty() {
+            exp_builder = exp_builder.parameters(params);
         }
         let explain_rows = match client.execute_query(exp_builder.build()?).await {
             Ok(out) => out
@@ -308,63 +609,133 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
         estimates.push((est_ru, exec_class, explain_rows));
     }
 
-    // 2. Cold rounds (interleaved so one idle window covers all shapes).
+    // 2. Cold rounds. One idle window makes one cold request: the first.
+    let runnable: Vec<usize> = (0..cases.len()).filter(|i| skipped[*i].is_none()).collect();
     let mut cold_by_case: Vec<Vec<TrialSample>> = vec![Vec::new(); cases.len()];
+    let mut post_idle_by_case: Vec<Vec<TrialSample>> = vec![Vec::new(); cases.len()];
     for round in 0..args.cold_rounds {
+        let order: Vec<usize> = match cold_only {
+            Some(index) => vec![index],
+            None => cold_round_order(runnable.len(), round, None)
+                .into_iter()
+                .map(|i| runnable[i])
+                .collect(),
+        };
+        let Some(first) = order.first().copied() else {
+            break;
+        };
         eprintln!(
-            "Cold round {}/{}: sleeping {} min for cold Lambda/cache...",
+            "Cold round {}/{}: idle {} min, then {} first...",
             round + 1,
             args.cold_rounds,
-            args.idle_minutes
+            args.idle_minutes,
+            cases[first].name
         );
         tokio::time::sleep(Duration::from_secs(args.idle_minutes * 60)).await;
-        for (idx, case) in cases.iter().enumerate() {
+        for (position, idx) in order.into_iter().enumerate() {
+            let case = &cases[idx];
             let tag = format!("{run_tag}-c{round}-{idx}");
-            let sample =
-                run_one_trial(&client, &conn.organization_id, &keys.graph_id, case, &tag).await;
+            // Cold trials read keys from the far end of the sample, away from the warm trials.
+            let trial = keys.person_keys.len().saturating_sub(1 + round);
+            let (params, key) = case.params_for(&keys, trial, args.key_mode);
+            let sample = run_one_trial(&client, org, graph, case, params, key, &tag).await;
             eprintln!(
-                "  [cold r{}] {:20} {:7.1} ms  open={:?}  exec={:?}  ru={:?}  err={:?}",
+                "  [{} r{}] {:28} {:8.1} ms  cold_flag={}  open_ms={}  exec_ms={}  read_units={}  err={}",
+                if position == 0 {
+                    "first-after-idle"
+                } else {
+                    "post-idle"
+                },
                 round + 1,
                 case.name,
                 sample.client_ms,
-                sample.server_open_ms,
-                sample.server_exec_ms,
-                sample.read_units,
-                sample.error
+                shown(sample.cold_flag),
+                shown_1(sample.server_open_ms),
+                shown_1(sample.server_exec_ms),
+                shown(sample.read_units),
+                sample
+                    .error
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), ErrorDetail::count_key)
             );
-            cold_by_case[idx].push(sample);
+            if position == 0 {
+                cold_by_case[idx].push(sample);
+            } else {
+                post_idle_by_case[idx].push(sample);
+            }
         }
     }
 
     // 3. Warm trials (1 unmeasured warmup + N measured trials per shape).
     let mut warm_by_case: Vec<Vec<TrialSample>> = vec![Vec::new(); cases.len()];
+    let mut fallback_by_case: Vec<Option<JobOutcome>> = vec![None; cases.len()];
     for (idx, case) in cases.iter().enumerate() {
+        if skipped[idx].is_some() {
+            continue;
+        }
         let warmup_tag = format!("{run_tag}-wu-{idx}");
-        let _ = run_one_trial(
-            &client,
-            &conn.organization_id,
-            &keys.graph_id,
-            case,
-            &warmup_tag,
-        )
-        .await;
+        let (params, key) = case.params_for(&keys, args.warm_trials, args.key_mode);
+        let _ = run_one_trial(&client, org, graph, case, params, key, &warmup_tag).await;
+
+        let mut refused_params: Option<QueryParameters> = None;
         for t in 0..args.warm_trials {
             let tag = format!("{run_tag}-w{t}-{idx}");
-            let sample =
-                run_one_trial(&client, &conn.organization_id, &keys.graph_id, case, &tag).await;
+            let (params, key) = case.params_for(&keys, t, args.key_mode);
+            let sample = run_one_trial(&client, org, graph, case, params.clone(), key, &tag).await;
+            if refused_params.is_none() && sample.error.as_ref().is_some_and(is_interactive_refusal)
+            {
+                refused_params = Some(params);
+            }
             warm_by_case[idx].push(sample);
         }
         let s = summarize(&warm_by_case[idx]);
         eprintln!(
-            "  [warm] {:20} p50={:7.1} ms  p95={:7.1} ms  open50={:?}  exec50={:?}  ru={:?}  err={}",
+            "  [warm] {:28} p50={:8.1} ms  p95={}  sd={}  open50_ms={}  exec50_ms={}  read_units={}  keys={}  err={}",
             case.name,
             s.p50_ms.unwrap_or(-1.0),
-            s.p95_ms.unwrap_or(-1.0),
-            s.server_open_p50_ms,
-            s.server_exec_p50_ms,
-            s.read_units_median,
+            s.p95_ms
+                .map(|v| format!("{v:.1} ms"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            s.stddev_ms
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            shown_1(s.server_open_p50_ms),
+            shown_1(s.server_exec_p50_ms),
+            shown(s.read_units_median),
+            s.distinct_keys,
             s.errors
         );
+
+        if let Some(params) = refused_params
+            && args.fallback_job
+            && !case.is_write
+        {
+            match inline_parameters(case.cypher, &params) {
+                Some(query) => {
+                    eprintln!("    interactive read was refused; running it as a query job...");
+                    let (outcome, _) = run_query_job(
+                        &setup_client,
+                        org,
+                        graph,
+                        &query,
+                        Duration::from_millis(500),
+                        Duration::from_secs(args.fallback_timeout_seconds),
+                    )
+                    .await;
+                    eprintln!(
+                        "    job {}: {:.1} s, read units {}",
+                        outcome.status,
+                        outcome.wall_ms / 1000.0,
+                        shown(outcome.read_units)
+                    );
+                    fallback_by_case[idx] = Some(outcome);
+                }
+                None => eprintln!(
+                    "    cannot inline parameters of {} for a query job",
+                    case.name
+                ),
+            }
+        }
     }
 
     let shapes: Vec<QueryShapeReport> = cases
@@ -372,38 +743,54 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
         .enumerate()
         .map(|(i, case)| {
             let (est_ru, exec_class, explain_rows) = estimates[i].clone();
-            let cold_trials = cold_by_case[i].clone();
-            let warm_trials = warm_by_case[i].clone();
-            let cold_summary = if cold_trials.is_empty() {
-                None
-            } else {
-                Some(summarize(&cold_trials))
-            };
+            let cold_trials = std::mem::take(&mut cold_by_case[i]);
+            let post_idle_trials = std::mem::take(&mut post_idle_by_case[i]);
+            let warm_trials = std::mem::take(&mut warm_by_case[i]);
+            let (cold, verified) = cold_accounting(&cold_trials, &post_idle_trials);
             let warm_summary = summarize(&warm_trials);
+            let usd_per_million = warm_summary.read_units_median.map(|ru| {
+                pricing::read_requests_usd(1_000_000) + pricing::read_units_usd(ru * 1_000_000)
+            });
             QueryShapeReport {
                 name: case.name.to_string(),
                 category: case.category.to_string(),
                 description: case.description.to_string(),
                 cypher: case.cypher.to_string(),
+                skipped: skipped[i].clone(),
                 estimated_read_units: est_ru,
                 execution_class: exec_class,
                 explain_rows,
-                cold_summary,
+                cold,
+                cold_summary: (!verified.is_empty()).then(|| summarize(&verified)),
+                post_idle_summary: (!post_idle_trials.is_empty())
+                    .then(|| summarize(&post_idle_trials)),
                 warm_summary,
+                estimated_customer_usd_per_million_requests: usd_per_million
+                    .filter(|_| !case.is_write),
+                fallback_job: fallback_by_case[i].take(),
                 cold_trials,
+                post_idle_trials,
                 warm_trials,
             }
         })
         .collect();
 
+    let run = RunMetadata::new(conn.probe_http_protocol().await);
     let report = MatrixReport {
-        recorded_at_utc: Utc::now().to_rfc3339(),
+        recorded_at_utc: run.recorded_at_utc.clone(),
+        run,
         endpoint: conn.endpoint.clone(),
         graph_id: keys.graph_id,
         scale: keys.scale,
         cold_rounds: args.cold_rounds,
         idle_minutes: args.idle_minutes,
+        cold_shape: args.cold_shape,
         warm_trials: args.warm_trials,
+        key_mode: args.key_mode,
+        min_samples_for_p95: stats::MIN_SAMPLES_FOR_P95,
+        shape_count: shapes.len(),
+        index_ready,
+        rate_card: RateCard::published(),
         shapes,
     };
 
@@ -414,4 +801,189 @@ pub async fn run_matrix(conn: &ConnectionConfig, args: MatrixArgs) -> Result<()>
     }
     println!("{json}");
     Ok(())
+}
+
+/// Count of each error key across trials, for tests and summaries.
+#[cfg(test)]
+fn error_keys(trials: &[TrialSample]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for trial in trials {
+        if let Some(error) = &trial.error {
+            *counts.entry(error.count_key()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::service_error_detail;
+
+    fn ok(ms: f64) -> TrialSample {
+        TrialSample {
+            client_ms: ms,
+            cold_flag: Some(false),
+            read_units: Some(3),
+            ..TrialSample::default()
+        }
+    }
+
+    fn refused(ms: f64, reason: &str) -> TrialSample {
+        failed_trial(
+            None,
+            ms,
+            service_error_detail(
+                400,
+                "ValidationException: refused",
+                Some(reason.to_string()),
+                None,
+                None,
+            ),
+        )
+    }
+
+    #[test]
+    fn five_trials_report_no_p95() {
+        let trials: Vec<TrialSample> = (1..=5).map(|v| ok(v as f64)).collect();
+        let s = summarize(&trials);
+        assert_eq!(s.samples, 5);
+        assert_eq!(s.p50_ms, Some(3.0));
+        assert_eq!(s.max_ms, Some(5.0));
+        assert_eq!(s.p95_ms, None, "p95 of 5 samples would be the maximum");
+        assert_eq!(s.mean_ms, Some(3.0));
+        assert!((s.stddev_ms.unwrap() - 1.5811).abs() < 1e-3);
+    }
+
+    #[test]
+    fn default_trial_count_reports_a_p95_below_max() {
+        let trials: Vec<TrialSample> = (1..=25).map(|v| ok(v as f64)).collect();
+        let s = summarize(&trials);
+        assert_eq!(s.p95_ms, Some(24.0));
+        assert_eq!(s.max_ms, Some(25.0));
+        assert!(s.p95_ms < s.max_ms);
+        assert_eq!(s.read_units_median, Some(3));
+    }
+
+    #[test]
+    fn p95_counts_successful_trials_only() {
+        // 25 trials, 6 refused: 19 latencies are not enough for a p95.
+        let mut trials: Vec<TrialSample> = (1..=19).map(|v| ok(v as f64)).collect();
+        trials.extend((0..6).map(|_| refused(30_000.0, "queryTimeout")));
+        let s = summarize(&trials);
+        assert_eq!((s.samples, s.ok, s.errors), (25, 19, 6));
+        assert_eq!(s.p95_ms, None);
+        assert_eq!(
+            s.max_ms,
+            Some(19.0),
+            "failed trials do not enter the OK latencies"
+        );
+        assert_eq!(s.error_p50_ms, Some(30_000.0));
+        assert_eq!(s.error_max_ms, Some(30_000.0));
+        assert_eq!(error_keys(&trials)["http_400:queryTimeout"], 6);
+    }
+
+    #[test]
+    fn summary_counts_distinct_keys_and_cold_flags() {
+        let mut trials: Vec<TrialSample> = (0..4)
+            .map(|i| TrialSample {
+                key: Some(format!("Person:{}", i % 2)),
+                ..ok(1.0)
+            })
+            .collect();
+        trials[0].cold_flag = Some(true);
+        trials[1].cold_flag = None;
+        let s = summarize(&trials);
+        assert_eq!(s.distinct_keys, 2);
+        assert_eq!(
+            (s.cold_flag_true, s.cold_flag_false, s.cold_flag_absent),
+            (1, 2, 1)
+        );
+        assert_eq!(summarize(&[]).p50_ms, None);
+    }
+
+    #[test]
+    fn only_first_after_idle_trials_the_service_calls_cold_are_cold() {
+        let cold = TrialSample {
+            cold_flag: Some(true),
+            ..ok(900.0)
+        };
+        let warm_container = ok(40.0);
+        let no_flag = TrialSample {
+            cold_flag: None,
+            ..ok(50.0)
+        };
+        let first_after_idle = vec![
+            cold.clone(),
+            warm_container,
+            no_flag,
+            refused(1.0, "queryTimeout"),
+        ];
+        // Fifteen shapes ran behind another one in the same idle window.
+        let post_idle: Vec<TrialSample> = (0..15).map(|_| ok(30.0)).collect();
+        let (acc, verified) = cold_accounting(&first_after_idle, &post_idle);
+        assert_eq!(
+            acc,
+            ColdAccounting {
+                first_after_idle: 4,
+                verified_cold: 1,
+                reported_warm: 1,
+                flag_absent: 1,
+                errors: 1,
+                post_idle: 15,
+            }
+        );
+        assert_eq!(verified.len(), 1);
+        assert_eq!(summarize(&verified).p50_ms, Some(900.0));
+    }
+
+    #[test]
+    fn cold_rounds_give_each_shape_its_own_first_slot_or_run_one_alone() {
+        assert_eq!(cold_round_order(4, 0, None), vec![0, 1, 2, 3]);
+        assert_eq!(cold_round_order(4, 1, None), vec![1, 2, 3, 0]);
+        assert_eq!(cold_round_order(4, 6, None), vec![2, 3, 0, 1]);
+        let firsts: BTreeSet<usize> = (0..4).map(|r| cold_round_order(4, r, None)[0]).collect();
+        assert_eq!(firsts.len(), 4);
+        // --cold-shape: nothing else runs in the idle window.
+        assert_eq!(cold_round_order(16, 3, Some(9)), vec![9]);
+        assert!(cold_round_order(0, 3, None).is_empty());
+    }
+
+    #[test]
+    fn refusals_trigger_the_job_fallback_and_bad_requests_do_not() {
+        for reason in [
+            "queryTimeout",
+            "responseTooLarge",
+            "rowLimitExceeded",
+            "other",
+        ] {
+            assert!(
+                is_interactive_refusal(refused(1.0, reason).error.as_ref().unwrap()),
+                "{reason}"
+            );
+        }
+        for reason in ["cannotParse", "fieldValidationFailed", "invalidToken"] {
+            assert!(
+                !is_interactive_refusal(refused(1.0, reason).error.as_ref().unwrap()),
+                "{reason}"
+            );
+        }
+        let status = |code: u16| service_error_detail(code, "x", None, None, None);
+        assert!(is_interactive_refusal(&status(504)));
+        assert!(!is_interactive_refusal(&status(429)));
+        assert!(!is_interactive_refusal(&status(403)));
+        let timeout = ErrorDetail {
+            label: "transport_timeout".to_string(),
+            ..ErrorDetail::default()
+        };
+        assert!(is_interactive_refusal(&timeout));
+    }
+
+    #[test]
+    fn trial_errors_serialize_without_headers() {
+        let json = serde_json::to_string(&refused(12.0, "queryTimeout")).unwrap();
+        assert!(json.contains("\"reason\":\"queryTimeout\""));
+        assert!(json.contains("\"status\":400"));
+        assert!(!json.to_ascii_lowercase().contains("header"));
+    }
 }
