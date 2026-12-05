@@ -26,11 +26,37 @@ fn locked_version(lock: &str, package: &str) -> Option<String> {
     None
 }
 
-fn main() {
+/// Tell Cargo when to run this script again. Once a script names any path,
+/// Cargo reruns it only when a named path changes, so every input of the
+/// recorded commit must be named: each tracked file (an edit makes the build
+/// `-dirty`), and the git files a commit, checkout or fetch rewrites.
+fn watch_inputs() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
+    if let Some(tracked) = git(&["ls-files"]) {
+        for path in tracked.lines().filter(|l| !l.is_empty()) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // `--git-path` resolves these for a worktree too, where `.git` is a file.
+    let mut git_files = vec![
+        "HEAD".to_string(),
+        "index".to_string(),
+        "packed-refs".to_string(),
+    ];
+    // On a branch HEAD only names the ref; a commit rewrites the ref's own file.
+    if let Some(branch_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        git_files.push(branch_ref);
+    }
+    for name in git_files {
+        if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+}
+
+fn main() {
+    watch_inputs();
 
     let sha = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     // Tracked files only: untracked scratch output must not mark a build dirty.

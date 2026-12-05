@@ -187,9 +187,55 @@ fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(value, |v, key| v.get(key))?.as_str()
 }
 
+fn bool_at(value: &Value, path: &[&str]) -> Option<bool> {
+    path.iter().try_fold(value, |v, key| v.get(key))?.as_bool()
+}
+
+/// Why an import report is not a result for the table, if it is not: it must
+/// have finished and loaded every node and edge type. A `--types` subset also
+/// ends `done`, with fewer nodes and edges than the SNB graph has.
+fn import_refusal(report: &Value) -> Option<&'static str> {
+    if str_at(report, &["status"]) != Some("done") {
+        Some("the import did not finish")
+    } else if bool_at(report, &["dataset", "complete_topology"]) != Some(true) {
+        Some("it did not import all 8 node and 23 edge types")
+    } else {
+        None
+    }
+}
+
+/// Why an export report is not a result for the table, if it is not: it must
+/// have finished, and written as many nodes and edges as the graph holds.
+fn export_refusal(report: &Value) -> Option<&'static str> {
+    if str_at(report, &["status"]) != Some("done") {
+        Some("the export did not finish")
+    } else if bool_at(report, &["counts_match_graph"]) != Some(true) {
+        Some("its node and edge counts were not confirmed against the graph")
+    } else {
+        None
+    }
+}
+
+/// The first report that is a result, with a note for each one passed over.
+fn first_publishable<'a>(
+    reports: &'a [(String, Value)],
+    refusal: fn(&Value) -> Option<&'static str>,
+    notes: &mut Vec<String>,
+) -> Option<&'a (String, Value)> {
+    for entry in reports {
+        match refusal(&entry.1) {
+            None => return Some(entry),
+            Some(why) => notes.push(format!("not used: {}: {why}", entry.0)),
+        }
+    }
+    None
+}
+
 /// Whether a ladder stage is a rate the graph sustained: almost nothing failed
-/// or was dropped by the load generator, and a write stage passed its audit.
-fn stage_is_clean(stage: &Value) -> bool {
+/// or was dropped by the load generator, and a stage of a ladder that writes
+/// (`writes`) has a durability audit that passed. A write stage with no audit
+/// was never checked, which is not a pass.
+fn stage_is_clean(stage: &Value, writes: bool) -> bool {
     let offered = u64_at(stage, &["offered"]).unwrap_or(0);
     let failed = u64_at(stage, &["errors_total"]).unwrap_or(0)
         + u64_at(stage, &["dropped_client_cap"]).unwrap_or(0);
@@ -200,7 +246,7 @@ fn stage_is_clean(stage: &Value) -> bool {
         Some(audit) if !audit.is_null() => {
             audit.get("within_unknown_bounds").and_then(Value::as_bool) == Some(true)
         }
-        _ => true,
+        _ => !writes,
     }
 }
 
@@ -221,7 +267,7 @@ fn best_stage<'a>(
                 .flatten()
                 .map(move |stage| (name.as_str(), stage))
         })
-        .filter(|(_, stage)| stage_is_clean(stage))
+        .filter(|(_, stage)| stage_is_clean(stage, mode != "read"))
         .filter_map(|(name, stage)| rate(stage).map(|r| (name, stage, r)))
         .filter(|(_, _, r)| *r > 0.0)
         .max_by(|a, b| a.2.total_cmp(&b.2))
@@ -307,11 +353,7 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
     };
 
     // Import: size, counts, idle cost, import time and cost.
-    if let Some((name, import)) = inputs
-        .imports
-        .iter()
-        .find(|(_, r)| str_at(r, &["status"]) == Some("done"))
-    {
+    if let Some((name, import)) = first_publishable(&inputs.imports, import_refusal, &mut notes) {
         notes.push(format!(
             "size, nodes, edges, idlePerMonth, importTime, importCost: {name}"
         ));
@@ -338,11 +380,7 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
     }
 
     // Export.
-    if let Some((name, export)) = inputs
-        .exports
-        .iter()
-        .find(|(_, r)| str_at(r, &["status"]) == Some("done"))
-    {
+    if let Some((name, export)) = first_publishable(&inputs.exports, export_refusal, &mut notes) {
         notes.push(format!("exportTime, exportCost: {name}"));
         if let Some(seconds) =
             f64_at(export, &["server_seconds"]).or_else(|| f64_at(export, &["wall_seconds"]))
@@ -581,6 +619,7 @@ mod tests {
     fn full_inputs() -> HomepageInputs {
         let import = json!({
             "scale": "sf300", "status": "done",
+            "dataset": {"complete_topology": true},
             "billed_source_bytes": 465_000_000_000u64,
             "graph_node_count": 893_000_000u64, "graph_edge_count": 3_370_000_000u64,
             "estimated_customer_storage_usd_per_month": 46.5,
@@ -588,7 +627,7 @@ mod tests {
             "estimated_customer_import_usd": 9.3,
         });
         let export = json!({
-            "scale": "sf300", "status": "done",
+            "scale": "sf300", "status": "done", "counts_match_graph": true,
             "wall_seconds": 1300.0, "server_seconds": 1262.0,
             "estimated_customer_export_usd": 9.3,
         });
@@ -789,6 +828,61 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_report_that_failed_its_own_check_is_not_published() {
+        // A `--types` subset ends `done` with fewer nodes and edges than SNB has.
+        let mut inputs = full_inputs();
+        inputs.imports[0].1["dataset"]["complete_topology"] = json!(false);
+        // The export wrote fewer rows than the graph holds.
+        inputs.exports[0].1["counts_match_graph"] = json!(false);
+        let (row, notes) = homepage_row("sf300", &inputs);
+        for value in [&row.size, &row.nodes, &row.edges, &row.idle_per_month] {
+            assert_eq!(value, MISSING);
+        }
+        assert_eq!(
+            (row.import_time.as_str(), row.import_cost.as_str()),
+            (MISSING, MISSING)
+        );
+        assert_eq!(
+            (row.export_time.as_str(), row.export_cost.as_str()),
+            (MISSING, MISSING)
+        );
+        assert!(notes.iter().any(|n| n.contains("not used: import.json")));
+        assert!(notes.iter().any(|n| n.contains("not used: export.json")));
+        // The other columns still come from their own reports.
+        assert_eq!(row.reads_per_sec, "19,300/s");
+
+        // A check that was never made is not a pass either.
+        let mut inputs = full_inputs();
+        inputs.imports[0]
+            .1
+            .as_object_mut()
+            .unwrap()
+            .remove("dataset");
+        inputs.exports[0].1["counts_match_graph"] = Value::Null;
+        let (row, _) = homepage_row("sf300", &inputs);
+        assert_eq!(
+            (row.nodes.as_str(), row.export_time.as_str()),
+            (MISSING, MISSING)
+        );
+
+        // A complete import later in the directory is used in place of the subset.
+        let mut inputs = full_inputs();
+        let complete = inputs.imports[0].clone();
+        inputs.imports[0].1["dataset"]["complete_topology"] = json!(false);
+        inputs.imports[0].1["graph_node_count"] = json!(5);
+        inputs
+            .imports
+            .push(("import-full.json".to_string(), complete.1));
+        let (row, notes) = homepage_row("sf300", &inputs);
+        assert_eq!(row.nodes, "893M");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("importCost: import-full.json"))
+        );
+    }
+
+    #[test]
     fn queued_writes_count_at_their_committed_rate() {
         let mut inputs = full_inputs();
         inputs.ladders.remove(1);
@@ -860,7 +954,8 @@ mod tests {
         // Another scale's report, a keys file and a stray file are not part of the row.
         write(
             "import-sf1.json",
-            &json!({"scale": "sf1", "status": "done", "import_wall_seconds": 1.0}),
+            &json!({"scale": "sf1", "status": "done", "import_wall_seconds": 1.0,
+                "dataset": {"complete_topology": true}}),
         );
         write("keys.json", &json!({"scale": "sf300", "person_keys": []}));
         std::fs::write(dir.path().join("ladder-notes.txt"), "not a report").unwrap();

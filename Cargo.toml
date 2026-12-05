@@ -20,3 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# A paused clock, so tests of polling and retry timing do not depend on the machine.
+tokio = { version = "1", features = ["test-util"] }

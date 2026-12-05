@@ -138,7 +138,7 @@ Every command takes `--help`. Sampling, arrival times, the operation mix and key
 - with `--data-dir`, a uniform reservoir sample of the source CSVs (the directory you imported, or the output of `prepare`);
 - without it, an equal share from each key-prefix stratum (`Person:10…` to `Person:99…`), found with `STARTS WITH`.
 
-Hot tags are the true top `--hot-tags` of every tag by incoming `hasTag` degree: one aggregation, run as a query job when the interactive query is refused. If that cannot run, a stratified sample of tags is counted instead and the keys file says so (`sampling.hot_tags_exact: false`). The keys file records the method, the seed, and the degree of each hot tag.
+Hot tags are the true top `--hot-tags` of every tag by incoming `hasTag` degree: one aggregation, run as a query job when the interactive query is refused. If that cannot run, a stratified sample of tags is counted instead and the keys file says so (`sampling.hot_tags_exact: false`). A sampled tag whose count fails is left out and counted in `sampling.hot_tag_probe_failures`; with failures there, the hot tags may not be the hottest sampled, because a refused count is likely a large one. The keys file records the method, the seed, and the degree of each hot tag.
 
 ### Latency matrix
 
@@ -184,7 +184,7 @@ The three traversal shapes over `hasCreator`, `replyOf`, `isLocatedIn` and `isPa
 ### Throughput ladder
 
 - **Open loop.** Send times are fixed before the stage starts and do not wait for responses. `--arrival poisson` (the default) draws exponential gaps from a seeded generator, as independent callers arrive; `--arrival fixed` spaces requests evenly, which is the gentlest load a rate can be. The report records which.
-- **Achieved rate.** `achieved_ok_rps` is `completed_ok / stage_seconds`: the requests offered inside the window that succeeded, over the length of the window. It cannot exceed the offered rate.
+- **Achieved rate.** `achieved_ok_rps` is `completed_ok / stage_seconds`: the requests offered inside the window that succeeded, over the length of the window. It cannot exceed `offered_rps`, the rate that was actually sent (`offered / stage_seconds`). `offered_rate` is the target. With fixed arrivals the two are equal; a Poisson stage sends a random number of requests, so `offered_rps`, and with it the achieved rate, can be a little above or below the target.
 - **No survivorship bias.** `ok_latency_ms` covers requests that succeeded, `error_latency_ms` those that failed, and `all_attempts_latency_ms` every request. A stage where slow requests fail must not look fast.
 - **The client is measured too.** `dispatch_lag_ms` is how late the load generator sent each request against its schedule, and `dropped_client_cap` counts arrivals it could not send. If either is large, the client was the limit, not the service. Histograms are owned by one aggregator task, so request tasks do not wait on a shared lock.
 - **HTTP protocol.** The client offers HTTP/2 and multiplexes requests (`--http2`, the default); `--http1` forces HTTP/1.1. Each report records the protocol a probe request actually negotiated (`run.http_protocol`).
@@ -214,7 +214,7 @@ A job that reports success is not yet a result. After each job the suite reads t
 - the job wrote the property to at least one node (`nodes_written > 0`);
 - a query finds the property on exactly that many nodes;
 - for BFS, more than one node was reached;
-- for WCC over every edge type, the number of components is at most `--max-component-ratio` of the nodes (default 5%). An SNB graph is almost one component; many components mean edges are missing.
+- for WCC over every edge type, the number of components is at most `--max-component-ratio` of the nodes (default 5%). An SNB graph is almost one component; many components mean edges are missing. A job that reports no component count fails this check.
 
 The command fails when a check fails. Because `knows` is stored once, analyse the friendship graph alone with `--edge-type knows --undirected`.
 
@@ -244,7 +244,7 @@ Every report starts with a `run` object: the CLI version, the git commit it was 
 
 Reports go under `results/`, which is ignored by git. Do not commit result files, credentials or bucket names to this repository.
 
-`report homepage --scale <label> --dir <dir>` reads the `import*.json`, `export*.json`, `ladder*.json`, `algorithms*.json` and `matrix*.json` files of one scale and prints one JSON row for the benchmark table on the Leyline homepage. A value is filled only from a report that finished and passed its own checks; anything else is `--`. On stderr it names the file and stage each value came from.
+`report homepage --scale <label> --dir <dir>` reads the `import*.json`, `export*.json`, `ladder*.json`, `algorithms*.json` and `matrix*.json` files of one scale and prints one JSON row for the benchmark table on the Leyline homepage. A value is filled only from a report that finished and passed its own checks; anything else is `--`. An import must have loaded all 8 node and 23 edge types, an export must have written as many nodes and edges as the graph holds, an algorithm's write-back must be verified, a ladder stage must have failed or dropped at most 1% of its requests and passed its write audit, and a cold start must have been reported cold by the service. On stderr it names the file and stage each value came from, and each report it passed over.
 
 ## Scaling to SF100 and above (in-place S3 import)
 

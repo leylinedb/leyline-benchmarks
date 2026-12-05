@@ -287,6 +287,32 @@ pub fn component_check(
     Some((ratio, ratio <= max_ratio))
 }
 
+/// What the connectivity check of a whole-graph WCC run found wrong, if
+/// anything. A check that could not run is a problem too: a run nobody checked
+/// is not a verified run.
+pub fn connectivity_problem(
+    component_count: Option<u64>,
+    nodes: u64,
+    max_ratio: f64,
+) -> Option<String> {
+    match (
+        component_check(component_count, nodes, max_ratio),
+        component_count,
+    ) {
+        (Some((_, true)), _) => None,
+        (Some((_, false)), _) => Some(format!(
+            "{} components over {nodes} nodes: the graph is not connected, edges are missing",
+            component_count.unwrap_or(0)
+        )),
+        (None, None) => Some(
+            "the job reported no component count, so the connectivity check could not run"
+                .to_string(),
+        ),
+        // No node was written: `write_back_problems` already says so.
+        (None, Some(_)) => None,
+    }
+}
+
 fn first_count(rows: &[ResultRow]) -> Option<u64> {
     match rows.first()?.first()? {
         Some(ResultValue::Integer(n)) => Some((*n).max(0) as u64),
@@ -531,10 +557,11 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                 let connected = component
                     .filter(|_| opts.edge_type.is_none())
                     .map(|(_, ok)| ok);
-                if connected == Some(false) {
-                    problems.push(format!(
-                        "{} components over {nodes_written} nodes: the graph is not connected, edges are missing",
-                        component_count.unwrap_or(0)
+                if algo == "wcc" && opts.edge_type.is_none() {
+                    problems.extend(connectivity_problem(
+                        component_count,
+                        nodes_written,
+                        args.max_component_ratio,
                     ));
                 }
                 Some(WriteBackCheck {
@@ -797,6 +824,18 @@ mod tests {
         assert!(ratio > 0.9 && !ok);
         assert_eq!(component_check(None, 10, 0.05), None);
         assert_eq!(component_check(Some(1), 0, 0.05), None);
+    }
+
+    #[test]
+    fn a_connectivity_check_that_could_not_run_is_a_problem() {
+        assert_eq!(connectivity_problem(Some(1), 3_181_724, 0.05), None);
+        let split = connectivity_problem(Some(2_900_000), 3_181_724, 0.05).unwrap();
+        assert!(split.contains("2900000 components"), "{split}");
+        // The job's summary had no component count: nothing was checked.
+        let unchecked = connectivity_problem(None, 3_181_724, 0.05).unwrap();
+        assert!(unchecked.contains("could not run"), "{unchecked}");
+        // An empty write-back is reported by the write-back check, once.
+        assert_eq!(connectivity_problem(Some(1), 0, 0.05), None);
     }
 
     #[test]

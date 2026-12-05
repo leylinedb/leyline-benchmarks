@@ -36,6 +36,11 @@ pub struct SamplingProvenance {
     /// Whether the hot tags are the true top of every tag, or the top of a sample.
     pub hot_tags_exact: bool,
     pub hot_tag_degrees: Vec<TagDegree>,
+    /// Candidate tags whose degree query failed during a degree probe. They are
+    /// left out of the ranking, and a count that is refused is likely a large
+    /// one: with failures here, the hot tags may not be the hottest sampled.
+    #[serde(default)]
+    pub hot_tag_probe_failures: usize,
     /// Sampled Person keys that were looked up in the graph, and how many were absent.
     pub person_keys_checked: usize,
     pub person_keys_missing: usize,

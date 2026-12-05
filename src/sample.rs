@@ -214,13 +214,15 @@ async fn sample_strata(
     Ok((merge_strata(strata, want, seed), hit))
 }
 
-/// Count the incoming hasTag degree of each candidate tag.
+/// Count the incoming hasTag degree of each candidate tag. A tag whose count
+/// fails is left out and counted: it has no known degree, and zero would be a
+/// guess, most likely a wrong one, because a refused count is a large count.
 async fn probe_tag_degrees(
     client: &LeylineClient,
     org_id: &str,
     graph_id: &str,
     candidates: &[String],
-) -> Result<Vec<TagDegree>> {
+) -> Result<(Vec<TagDegree>, usize)> {
     let sem = Arc::new(Semaphore::new(QUERY_CONCURRENCY));
     let mut tasks = Vec::with_capacity(candidates.len());
     for tag in candidates {
@@ -238,20 +240,42 @@ async fn probe_tag_degrees(
                 "MATCH (t:Tag {key: $key})<-[:hasTag]-(m) RETURN count(m)",
                 Some(params_one("key", str_param(tag.clone()))),
             )
-            .await
-            .unwrap_or_default();
-            let degree = match rows.first().and_then(|r| r.first()) {
-                Some(Some(ResultValue::Integer(n))) => *n,
-                _ => 0,
-            };
-            TagDegree { key: tag, degree }
+            .await;
+            (tag, rows)
         }));
     }
-    let mut degrees = Vec::with_capacity(tasks.len());
+    let mut outcomes = Vec::with_capacity(tasks.len());
     for task in tasks {
-        degrees.push(task.await?);
+        outcomes.push(task.await?);
     }
-    Ok(degrees)
+    Ok(tag_degrees_from(outcomes))
+}
+
+/// Split probe outcomes into known degrees and a count of failures. The first
+/// failure is printed, so the reason is not lost.
+fn tag_degrees_from(outcomes: Vec<(String, Result<Vec<ResultRow>>)>) -> (Vec<TagDegree>, usize) {
+    let mut degrees = Vec::with_capacity(outcomes.len());
+    let mut failures = 0;
+    for (key, rows) in outcomes {
+        let degree = match rows {
+            Ok(rows) => match rows.first().and_then(|r| r.first()) {
+                Some(Some(ResultValue::Integer(n))) => Some(*n),
+                // `count()` over no match is one row holding 0; anything else is not a count.
+                _ => None,
+            },
+            Err(err) => {
+                if failures == 0 {
+                    eprintln!("Degree query failed for {key}: {err:#}");
+                }
+                None
+            }
+        };
+        match degree {
+            Some(degree) => degrees.push(TagDegree { key, degree }),
+            None => failures += 1,
+        }
+    }
+    (degrees, failures)
 }
 
 /// The `top` highest-degree tags, hottest first; ties keep key order.
@@ -381,17 +405,31 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
             }
         }
     }
-    let (hot_tag_method, hot_tags_exact, hot_tag_degrees) = match hot {
+    let (hot_tag_method, hot_tags_exact, hot_tag_degrees, hot_tag_probe_failures) = match hot {
         Some((method, degrees)) if !degrees.is_empty() => {
-            (method, true, rank_hot_tags(degrees, args.hot_tags))
+            (method, true, rank_hot_tags(degrees, args.hot_tags), 0)
         }
         _ => {
             eprintln!("Probing the degree of {} sampled tags...", tag_keys.len());
-            let degrees = probe_tag_degrees(&client, org, graph, &tag_keys).await?;
+            let (degrees, failures) = probe_tag_degrees(&client, org, graph, &tag_keys).await?;
+            if failures > 0 {
+                if degrees.is_empty() {
+                    bail!(
+                        "the degree query failed for all {failures} sampled tags: no hot tag is known"
+                    );
+                }
+                eprintln!(
+                    "warning: the degree query failed for {failures} of {} sampled tags. \
+                     They are left out of the ranking; a refused count is likely a large one, \
+                     so the hot tags may not be the hottest sampled.",
+                    tag_keys.len()
+                );
+            }
             (
                 "stratified-degree-probe",
                 false,
                 rank_hot_tags(degrees, args.hot_tags),
+                failures,
             )
         }
     };
@@ -440,6 +478,7 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
             hot_tag_method: hot_tag_method.to_string(),
             hot_tags_exact,
             hot_tag_degrees,
+            hot_tag_probe_failures,
             person_keys_checked: checked,
             person_keys_missing: missing,
         }),
@@ -547,6 +586,27 @@ mod tests {
         let hot = rank_hot_tags(degrees, 3);
         let keys: Vec<&str> = hot.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["Tag:zzz", "Tag:099", "Tag:098"]);
+    }
+
+    #[test]
+    fn a_tag_whose_count_failed_has_no_degree_and_is_counted() {
+        let count =
+            |n: i64| -> Result<Vec<ResultRow>> { Ok(vec![vec![Some(ResultValue::Integer(n))]]) };
+        let (degrees, failures) = tag_degrees_from(vec![
+            ("Tag:1".to_string(), count(40)),
+            // The hottest tag: its count was refused.
+            (
+                "Tag:2".to_string(),
+                Err(anyhow::anyhow!("HTTP 400 queryTimeout")),
+            ),
+            ("Tag:3".to_string(), count(0)),
+            // A response that is not a count.
+            ("Tag:4".to_string(), Ok(Vec::new())),
+        ]);
+        assert_eq!(failures, 2);
+        let keys: Vec<(&str, i64)> = degrees.iter().map(|t| (t.key.as_str(), t.degree)).collect();
+        // A real zero is a degree; a failure is not ranked as zero.
+        assert_eq!(keys, [("Tag:1", 40), ("Tag:3", 0)]);
     }
 
     #[test]

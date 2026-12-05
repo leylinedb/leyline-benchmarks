@@ -12,7 +12,7 @@ use hdrhistogram::serialization::Deserializer;
 use crate::homepage::{HomepageArgs, run_homepage};
 use crate::ladder::{
     ArrivalProcess, HistogramSummary, LadderReport, RetryCounts, StageCost, StageReport,
-    WriteAudit, achieved_ok_rps, summarize_histogram,
+    WriteAudit, achieved_ok_rps, offered_rps, summarize_histogram,
 };
 
 #[derive(Subcommand, Debug)]
@@ -304,6 +304,7 @@ fn merge_stage(index: usize, slice: &[&StageReport]) -> Result<StageReport> {
     };
 
     let completed_ok = sum_u(|s| s.completed_ok);
+    let offered = sum_u(|s| s.offered);
     let cost = StageCost::merged(slice.iter().map(|s| &s.cost));
     Ok(StageReport {
         stage_index: index,
@@ -316,7 +317,8 @@ fn merge_stage(index: usize, slice: &[&StageReport]) -> Result<StageReport> {
         queued_rate: sum_f(|s| s.queued_rate),
         stage_seconds,
         elapsed_seconds: slice.iter().map(|s| s.elapsed_seconds).fold(0.0, f64::max),
-        offered: sum_u(|s| s.offered),
+        offered,
+        offered_rps: offered_rps(offered, stage_seconds),
         dropped_client_cap: sum_u(|s| s.dropped_client_cap),
         completed_ok,
         errors_total: sum_u(|s| s.errors_total),
@@ -391,16 +393,17 @@ pub fn render_markdown(report: &LadderReport) -> String {
         report.run.git_sha
     );
     out.push_str(
-        "| Stage | Offered (req/s) | Achieved OK (req/s) | OK | Errors | Dropped | OK p50 (ms) | OK p95 (ms) | OK p99 (ms) | Error p50 (ms) | All p99 (ms) | Dispatch lag p99 (ms) |\n",
+        "| Stage | Target (req/s) | Sent (req/s) | Achieved OK (req/s) | OK | Errors | Dropped | OK p50 (ms) | OK p95 (ms) | OK p99 (ms) | Error p50 (ms) | All p99 (ms) | Dispatch lag p99 (ms) |\n",
     );
-    out.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for s in &report.stages {
         let ok = s.ok_latency_ms.as_ref();
         let _ = writeln!(
             out,
-            "| {} | {:.0} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {:.0} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             s.stage_index + 1,
             s.offered_rate,
+            s.offered_rps,
             s.achieved_ok_rps,
             s.completed_ok,
             s.errors_total,
@@ -543,6 +546,7 @@ mod tests {
             stage_seconds: 30,
             elapsed_seconds: 30.2,
             offered: 3000,
+            offered_rps: offered_rps(3000, 30),
             dropped_client_cap: 1,
             completed_ok: 2990,
             errors_total: 9,
@@ -639,7 +643,8 @@ mod tests {
         assert_eq!(s.dropped_client_cap, 2);
         // The merged rate comes from the merged count, over the one stage window.
         assert!((s.achieved_ok_rps - 5980.0 / 30.0).abs() < 1e-9);
-        assert!(s.achieved_ok_rps <= s.offered_rate);
+        assert_eq!(s.offered_rps, 200.0);
+        assert!(s.achieved_ok_rps <= s.offered_rps);
         assert_eq!(s.error_counts["http_429"], 18);
         assert_eq!(s.cost.read_requests_ok, 5980);
         assert_eq!(s.read_units_total, 11_960);
@@ -815,7 +820,7 @@ mod tests {
         reports[1].stages[0].write_audit = Some(audit("b", &[14, 16]));
         let text = render_markdown(&merge_reports(&reports, 0.9).unwrap());
         assert!(text.contains("2 worker(s)"));
-        assert!(text.contains("| 1 | 200 | 199.3 | 5980 | 18 | 2 |"));
+        assert!(text.contains("| 1 | 200 | 200.0 | 199.3 | 5980 | 18 | 2 |"));
         assert!(text.contains("Error p50 (ms)"));
         assert!(text.contains("| false | false |"));
         // A stage of 18 failed requests has no p95 to show for them, only a median.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -19,6 +19,7 @@ use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::client::{ConnectionConfig, ErrorDetail, call_failed, describe_error};
@@ -321,10 +322,15 @@ pub struct StageReport {
     /// Seconds until the last response arrived, the tail after the window included.
     pub elapsed_seconds: f64,
     pub offered: u64,
+    /// `offered / stage_seconds`: the rate that was actually sent. With Poisson
+    /// arrivals the number of requests in a window is random, so this varies
+    /// around `offered_rate`; with fixed arrivals the two are equal.
+    pub offered_rps: f64,
     pub dropped_client_cap: u64,
     pub completed_ok: u64,
     pub errors_total: u64,
-    /// `completed_ok / stage_seconds`: requests offered inside the window that succeeded.
+    /// `completed_ok / stage_seconds`: requests offered inside the window that
+    /// succeeded. Never above `offered_rps`.
     pub achieved_ok_rps: f64,
     pub error_counts: BTreeMap<String, u64>,
     /// Read units of every successful request, reads and writes together.
@@ -418,9 +424,16 @@ pub fn effective_seed(seed: u64, worker_id: Option<&str>) -> u64 {
 
 /// Successful requests per second of the load window. Requests offered in the
 /// window are counted even when they finish after it, and the divisor is the
-/// window itself, so the result can never exceed the rate that was offered.
+/// window itself, so the result can never exceed `offered_rps`, the rate that
+/// was actually sent. It can exceed the nominal rate of a Poisson stage, which
+/// sends a random number of requests.
 pub fn achieved_ok_rps(completed_ok: u64, stage_seconds: u64) -> f64 {
     completed_ok as f64 / stage_seconds.max(1) as f64
+}
+
+/// Requests sent per second of the load window: `offered / stage_seconds`.
+pub fn offered_rps(offered: u64, stage_seconds: u64) -> f64 {
+    offered as f64 / stage_seconds.max(1) as f64
 }
 
 /// The send time of every request of a stage, as an offset from its start.
@@ -1228,7 +1241,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
     for offset in offsets {
         let target_time = stage_start + offset;
         if target_time > Instant::now() {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)).await;
+            tokio::time::sleep_until(target_time).await;
         }
         let dispatch_lag_us = Instant::now()
             .saturating_duration_since(target_time)
@@ -1421,6 +1434,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
         stage_seconds: spec.seconds,
         elapsed_seconds,
         offered,
+        offered_rps: offered_rps(offered, spec.seconds),
         dropped_client_cap,
         completed_ok: agg.completed_ok,
         errors_total: agg.errors_total,
@@ -1662,6 +1676,27 @@ pub mod tests {
         assert_eq!(achieved_ok_rps(0, 30), 0.0);
     }
 
+    #[test]
+    fn a_poisson_stage_is_bounded_by_what_it_sent_not_by_its_nominal_rate() {
+        let (rate, seconds) = (100.0, 30u64);
+        let mut above_nominal = 0;
+        for seed in 0..50 {
+            let offered =
+                arrival_offsets(rate, seconds, ArrivalProcess::Poisson, seed).len() as u64;
+            let sent = offered_rps(offered, seconds);
+            // Every request succeeded: the achieved rate is the sent rate.
+            assert_eq!(achieved_ok_rps(offered, seconds), sent);
+            // Some failed: it is below.
+            assert!(achieved_ok_rps(offered - 10, seconds) < sent);
+            if sent > rate {
+                above_nominal += 1;
+            }
+        }
+        // A Poisson count is above its mean in roughly half of all windows.
+        assert!((10..=40).contains(&above_nominal), "{above_nominal}");
+        assert_eq!(offered_rps(0, 0), 0.0);
+    }
+
     // --- query cost ---
 
     #[test]
@@ -1899,7 +1934,9 @@ pub mod tests {
         (accepted, status)
     }
 
-    #[tokio::test]
+    // The clock of these tests is paused: sleeps advance it instantly and by
+    // exactly their length, so the lags below do not depend on the machine.
+    #[tokio::test(start_paused = true)]
     async fn visibility_lag_is_the_commit_delay_not_the_rest_of_the_stage() {
         // A stage of 1.2 s; every write commits 60 ms after acceptance.
         let (accepted, status) = committing_after(Duration::from_millis(60));
@@ -1952,7 +1989,7 @@ pub mod tests {
         assert_eq!(out.drain_seconds, 0.0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn drain_seconds_times_only_the_backlog_after_the_stage() {
         let (accepted, status) = committing_after(Duration::from_millis(300));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1989,7 +2026,7 @@ pub mod tests {
         assert!(gaps.min_ms >= 15.0, "polls are paced: {} ms", gaps.min_ms);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pending_and_rejected_writes_are_counted_per_counter() {
         let (tx, rx) = mpsc::unbounded_channel();
         for (i, write_id) in ["stuck", "rejected", "stuck2"].into_iter().enumerate() {
@@ -2120,7 +2157,7 @@ pub mod tests {
         )));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn materialization_pending_is_retried_with_the_same_client_token() {
         let tokens: Arc<Mutex<Vec<String>>> = Arc::default();
         let calls = Arc::new(AtomicU32::new(0));
@@ -2145,7 +2182,7 @@ pub mod tests {
         assert_eq!(*tokens.lock().unwrap(), vec!["token-1"; 3]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retries_stop_at_the_limit_and_final_refusals_are_not_retried() {
         let calls = Arc::new(AtomicU32::new(0));
         let always_pending = {
