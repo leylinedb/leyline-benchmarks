@@ -48,9 +48,16 @@ pub struct HomepageRow {
     pub export_time: String,
     pub export_cost: String,
     pub page_rank: String,
-    pub communities: String,
-    pub bfs: String,
+    pub ppr: String,
     pub wcc: String,
+    pub communities: String,
+    pub louvain: String,
+    pub bfs: String,
+    pub sssp: String,
+    pub lcc: String,
+    pub triangle_count: String,
+    pub scc: String,
+    pub kcore: String,
     pub algo_cost: String,
     pub read_p50_ms: String,
     pub read_p99_ms: String,
@@ -342,9 +349,16 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
         export_time: missing(),
         export_cost: missing(),
         page_rank: missing(),
-        communities: missing(),
-        bfs: missing(),
+        ppr: missing(),
         wcc: missing(),
+        communities: missing(),
+        louvain: missing(),
+        bfs: missing(),
+        sssp: missing(),
+        lcc: missing(),
+        triangle_count: missing(),
+        scc: missing(),
+        kcore: missing(),
         algo_cost: missing(),
         read_p50_ms: missing(),
         read_p99_ms: missing(),
@@ -440,26 +454,43 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
     let mut algos_priced = 0;
     for (algorithm, field) in [
         ("pagerank", "pageRank"),
-        ("cdlp", "communities"),
-        ("bfs", "bfs"),
+        ("ppr", "ppr"),
         ("wcc", "wcc"),
+        ("cdlp", "communities"),
+        ("louvain", "louvain"),
+        ("bfs", "bfs"),
+        ("sssp", "sssp"),
+        ("lcc", "lcc"),
+        ("triangle_count", "triangleCount"),
+        ("scc", "scc"),
+        ("kcore", "kcore"),
     ] {
         let Some((name, run)) = verified_run(&inputs.algorithms, algorithm) else {
             continue;
         };
-        notes.push(format!("{field}: {name}"));
+        let usd = f64_at(run, &["estimated_customer_usd"]);
+        if let Some(cost) = usd {
+            notes.push(format!("{field}: {name} ({})", fmt_usd(cost)));
+            algo_usd += cost;
+            algos_priced += 1;
+        } else {
+            notes.push(format!("{field}: {name}"));
+        }
         if let Some(seconds) = run_seconds(run) {
             let text = fmt_duration(seconds);
             match algorithm {
                 "pagerank" => row.page_rank = text,
+                "ppr" => row.ppr = text,
+                "wcc" => row.wcc = text,
                 "cdlp" => row.communities = text,
+                "louvain" => row.louvain = text,
                 "bfs" => row.bfs = text,
-                _ => row.wcc = text,
+                "sssp" => row.sssp = text,
+                "lcc" => row.lcc = text,
+                "triangle_count" => row.triangle_count = text,
+                "scc" => row.scc = text,
+                _ => row.kcore = text,
             }
-        }
-        if let Some(usd) = f64_at(run, &["estimated_customer_usd"]) {
-            algo_usd += usd;
-            algos_priced += 1;
         }
     }
     if algos_priced > 0 {
@@ -505,9 +536,16 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
         &row.export_time,
         &row.export_cost,
         &row.page_rank,
-        &row.communities,
-        &row.bfs,
+        &row.ppr,
         &row.wcc,
+        &row.communities,
+        &row.louvain,
+        &row.bfs,
+        &row.sssp,
+        &row.lcc,
+        &row.triangle_count,
+        &row.scc,
+        &row.kcore,
         &row.algo_cost,
         &row.read_p50_ms,
         &row.read_p99_ms,
@@ -664,9 +702,16 @@ mod tests {
             "scale": "sf300",
             "runs": [
                 run("pagerank", 60.535, 0.2701),
+                run("ppr", 58.2, 0.25),
                 run("wcc", 38.2, 0.21),
                 run("cdlp", 71.102, 0.299),
+                run("louvain", 94.0, 0.41),
                 run("bfs", 45.654, 0.2285),
+                run("sssp", 52.3, 0.26),
+                run("lcc", 120.0, 0.55),
+                run("triangle_count", 118.4, 0.54),
+                run("scc", 44.1, 0.22),
+                run("kcore", 49.8, 0.24),
             ],
         });
         let matrix = json!({
@@ -709,10 +754,17 @@ mod tests {
                 export_time: "21 min".to_string(),
                 export_cost: "$9.30".to_string(),
                 page_rank: "61 s".to_string(),
-                communities: "71 s".to_string(),
-                bfs: "46 s".to_string(),
+                ppr: "58 s".to_string(),
                 wcc: "38 s".to_string(),
-                algo_cost: "$1.01".to_string(),
+                communities: "71 s".to_string(),
+                louvain: "1.6 min".to_string(),
+                bfs: "46 s".to_string(),
+                sssp: "52 s".to_string(),
+                lcc: "2 min".to_string(),
+                triangle_count: "2 min".to_string(),
+                scc: "44 s".to_string(),
+                kcore: "50 s".to_string(),
+                algo_cost: "$3.48".to_string(),
                 read_p50_ms: "12.3".to_string(),
                 read_p99_ms: "48.7".to_string(),
                 cold_start_ms: "842".to_string(),
@@ -758,9 +810,16 @@ mod tests {
             "exportTime",
             "exportCost",
             "pageRank",
-            "communities",
-            "bfs",
+            "ppr",
             "wcc",
+            "communities",
+            "louvain",
+            "bfs",
+            "sssp",
+            "lcc",
+            "triangleCount",
+            "scc",
+            "kcore",
             "algoCost",
             "readP50Ms",
             "readP99Ms",
@@ -833,7 +892,7 @@ mod tests {
         // PageRank succeeded, but its result was not found in the graph.
         inputs.algorithms[0].1["runs"][0]["write_back"]["verified"] = json!(false);
         // BFS failed.
-        inputs.algorithms[0].1["runs"][3]["job"]["status"] = json!("failed");
+        inputs.algorithms[0].1["runs"][5]["job"]["status"] = json!("failed");
         // The synchronous write stage lost or doubled an increment.
         inputs.ladders[1].1["stages"][0]["write_audit"]["within_unknown_bounds"] = json!(false);
         // No request of the cold round was reported cold by the service.
@@ -846,8 +905,8 @@ mod tests {
         assert_eq!(row.page_rank, MISSING);
         assert_eq!(row.bfs, MISSING);
         assert_eq!(row.wcc, "38 s");
-        // The cost counts the two verified runs only.
-        assert_eq!(row.algo_cost, "$0.51");
+        // The cost counts the nine verified runs only ($3.4776 - $0.2701 - $0.2285 = $2.9790).
+        assert_eq!(row.algo_cost, "$2.98");
         assert_eq!(row.writes_per_sec, MISSING);
         assert_eq!(row.cold_start_ms, MISSING);
         assert_eq!(row.reads_per_sec, "19,300/s");

@@ -85,7 +85,7 @@ enum Command {
     Matrix(MatrixArgs),
     /// Run an open-loop read, sync-write, queued-write, or mixed throughput ladder with durability audit.
     Ladder(LadderArgs),
-    /// Run built-in graph algorithms (PageRank, WCC, CDLP, BFS, LCC) and verify what they wrote.
+    /// Run built-in graph algorithms (PageRank, PPR, WCC, CDLP, Louvain, BFS, SSSP, LCC, Triangle Count, SCC, K-Core) and verify what they wrote.
     Algorithms(AlgorithmsArgs),
     /// Merge ladder JSON files of one run into a Markdown summary, or print a homepage row.
     Report(ReportArgs),
