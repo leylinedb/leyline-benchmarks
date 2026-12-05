@@ -316,6 +316,26 @@ pub fn connectivity_problem(
     }
 }
 
+/// Why one run makes the command fail, if it does. `job` is `Err` with the
+/// status of a job that did not succeed; `write_back` is whether the result
+/// was verified, and what was wrong with it.
+///
+/// A job that did not succeed is reported as that, whatever else is known. A
+/// job that succeeded with no node-property result left nothing to verify,
+/// which is a failure too: only a verified write-back passes.
+pub fn run_failure(
+    algorithm: &str,
+    job: Result<(), &str>,
+    write_back: Option<(bool, &[String])>,
+) -> Option<String> {
+    match (job, write_back) {
+        (Err(status), _) => Some(format!("{algorithm} ended {status}")),
+        (Ok(()), None) => Some(format!("{algorithm} returned no node property")),
+        (Ok(()), Some((false, problems))) => Some(format!("{algorithm}: {}", problems.join("; "))),
+        (Ok(()), Some((true, _))) => None,
+    }
+}
+
 /// What a run says about the connectivity of the graph.
 #[derive(Debug, PartialEq)]
 pub struct Connectivity {
@@ -658,15 +678,17 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
 
     let failures: Vec<String> = runs
         .iter()
-        .filter_map(|run| match &run.write_back {
-            _ if !run.job.succeeded() => {
-                Some(format!("{} ended {}", run.algorithm, run.job.status))
-            }
-            None => Some(format!("{} returned no node property", run.algorithm)),
-            Some(check) if !check.verified => {
-                Some(format!("{}: {}", run.algorithm, check.problems.join("; ")))
-            }
-            Some(_) => None,
+        .filter_map(|run| {
+            run_failure(
+                &run.algorithm,
+                run.job
+                    .succeeded()
+                    .then_some(())
+                    .ok_or(run.job.status.as_str()),
+                run.write_back
+                    .as_ref()
+                    .map(|check| (check.verified, check.problems.as_slice())),
+            )
         })
         .collect();
 
@@ -861,6 +883,39 @@ mod tests {
         assert!(ratio > 0.9 && !ok);
         assert_eq!(component_check(None, 10, 0.05), None);
         assert_eq!(component_check(Some(1), 0, 0.05), None);
+    }
+
+    #[test]
+    fn only_a_verified_write_back_lets_a_run_pass() {
+        let problems = vec![
+            "wrote no node".to_string(),
+            "read back 0 of 5 nodes".to_string(),
+        ];
+        // Verified: the one way to pass.
+        assert_eq!(run_failure("pagerank", Ok(()), Some((true, &[]))), None);
+        // Succeeded, and the result is not in the graph.
+        assert_eq!(
+            run_failure("pagerank", Ok(()), Some((false, &problems))).unwrap(),
+            "pagerank: wrote no node; read back 0 of 5 nodes"
+        );
+        // Succeeded with nothing to verify is not a pass.
+        assert_eq!(
+            run_failure("wcc", Ok(()), None).unwrap(),
+            "wcc returned no node property"
+        );
+        // A job that did not succeed is named as that, with or without a result.
+        assert_eq!(
+            run_failure("bfs", Err("failed"), None).unwrap(),
+            "bfs ended failed"
+        );
+        assert_eq!(
+            run_failure("bfs", Err("timedOut"), Some((true, &[]))).unwrap(),
+            "bfs ended timedOut"
+        );
+        assert_eq!(
+            run_failure("bfs", Err("cancelled"), Some((false, &problems))).unwrap(),
+            "bfs ended cancelled"
+        );
     }
 
     #[test]
