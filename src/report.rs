@@ -44,7 +44,9 @@ pub struct ReportArgs {
 fn decode_hist(b64: &str) -> Result<Histogram<u64>> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
     let mut cursor = std::io::Cursor::new(bytes);
-    Ok(Deserializer::new().deserialize(&mut cursor)?)
+    let mut h: Histogram<u64> = Deserializer::new().deserialize(&mut cursor)?;
+    h.auto(true);
+    Ok(h)
 }
 
 fn merge_hist_opt<'a>(
@@ -926,5 +928,38 @@ mod tests {
         assert_eq!(tl[1].completed_ok, 80);
         assert_eq!(tl[2].epoch_second, 1_700_000_003);
         assert_eq!(tl[2].completed_ok, 90);
+    }
+
+    #[test]
+    fn merge_combines_auto_resized_bucket_histograms_across_scales() {
+        let mut h_fast = Histogram::<u64>::new(2).unwrap();
+        h_fast.record(500).unwrap();
+        let mut h_slow = Histogram::<u64>::new(2).unwrap();
+        h_slow.record(5_000_000).unwrap();
+
+        let mut reports = pair();
+        reports[0].stages[0].timeline = vec![SecondBucket {
+            epoch_second: 1_700_000_010,
+            completed_ok: 1,
+            errors_total: 0,
+            read_units_total: 2,
+            ok_latency_ms: summarize_histogram(&h_fast),
+            server_exec_ms: None,
+            server_open_ms: None,
+        }];
+        reports[1].stages[0].timeline = vec![SecondBucket {
+            epoch_second: 1_700_000_010,
+            completed_ok: 1,
+            errors_total: 0,
+            read_units_total: 2,
+            ok_latency_ms: summarize_histogram(&h_slow),
+            server_exec_ms: None,
+            server_open_ms: None,
+        }];
+        let merged = merge_reports(&reports, 0.9).unwrap();
+        let ok = merged.stages[0].timeline[0].ok_latency_ms.as_ref().unwrap();
+        assert_eq!(ok.count, 2);
+        assert!(ok.min_ms < 1.0);
+        assert!(ok.max_ms >= 4_900.0);
     }
 }
