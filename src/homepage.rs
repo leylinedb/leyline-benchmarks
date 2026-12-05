@@ -388,7 +388,11 @@ pub fn homepage_row(scale: &str, inputs: &HomepageInputs) -> (HomepageRow, Vec<S
         if let Some(seconds) = f64_at(import, &["import_wall_seconds"]) {
             row.import_time = fmt_duration(seconds);
         }
-        if let Some(usd) = f64_at(import, &["estimated_customer_import_usd"]) {
+        if let Some(usd) = f64_at(import, &["estimated_customer_import_usd"]).or_else(|| {
+            u64_at(import, &["billed_source_bytes"])
+                .or_else(|| u64_at(import, &["local_source_bytes"]))
+                .map(crate::pricing::import_usd)
+        }) {
             row.import_cost = fmt_usd(usd);
         }
     }

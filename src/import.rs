@@ -906,7 +906,7 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
             graph_size_bytes,
             graph_index_bytes,
         ),
-        estimated_customer_import_usd: billed_source_bytes.map(pricing::import_usd),
+        estimated_customer_import_usd: source_bytes_for_rate.map(pricing::import_usd),
         rate_card: RateCard::published(),
         phase_transitions,
     };
