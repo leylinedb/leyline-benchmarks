@@ -800,6 +800,32 @@ mod tests {
     }
 
     #[test]
+    fn a_write_stage_nobody_audited_is_not_published() {
+        // The sync-write stage has no audit: its increments were never checked.
+        let mut inputs = full_inputs();
+        inputs.ladders[1].1["stages"][0]["write_audit"] = Value::Null;
+        let (row, _) = homepage_row("sf300", &inputs);
+        assert_eq!(row.writes_per_sec, MISSING);
+        // A read stage needs no audit.
+        assert_eq!(row.reads_per_sec, "19,300/s");
+    }
+
+    #[test]
+    fn requests_the_load_generator_dropped_count_as_failures() {
+        let mut inputs = full_inputs();
+        // No request failed, but the client could not send 10,000 of 580,000.
+        inputs.ladders[0].1["stages"][1]["errors_total"] = json!(0);
+        inputs.ladders[0].1["stages"][1]["dropped_client_cap"] = json!(10_000);
+        let (row, _) = homepage_row("sf300", &inputs);
+        // The 19,320/s stage is no longer a sustained rate; the stage below it is.
+        assert_eq!(row.reads_per_sec, "10,000/s");
+        // Exactly 1% is still within the limit.
+        inputs.ladders[0].1["stages"][1]["dropped_client_cap"] = json!(5_800);
+        let (row, _) = homepage_row("sf300", &inputs);
+        assert_eq!(row.reads_per_sec, "19,300/s");
+    }
+
+    #[test]
     fn failed_or_unverified_results_are_not_published() {
         let mut inputs = full_inputs();
         inputs.imports[0].1["status"] = json!("failed");

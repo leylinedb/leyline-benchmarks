@@ -138,7 +138,9 @@ Every command takes `--help`. Sampling, arrival times, the operation mix and key
 - with `--data-dir`, a uniform reservoir sample of the source CSVs (the directory you imported, or the output of `prepare`);
 - without it, an equal share from each key-prefix stratum (`Person:10…` to `Person:99…`), found with `STARTS WITH`.
 
-Hot tags are the true top `--hot-tags` of every tag by incoming `hasTag` degree: one aggregation, run as a query job when the interactive query is refused. If that cannot run, a stratified sample of tags is counted instead and the keys file says so (`sampling.hot_tags_exact: false`). A sampled tag whose count fails is left out and counted in `sampling.hot_tag_probe_failures`; with failures there, the hot tags may not be the hottest sampled, because a refused count is likely a large one. The keys file records the method, the seed, and the degree of each hot tag.
+Hot tags are the true top `--hot-tags` of every tag by incoming `hasTag` degree: one aggregation, run as a query job when the interactive query is refused. If that cannot run, a stratified sample of tags is counted instead and the keys file says so (`sampling.hot_tags_exact: false`). A sampled tag whose count fails is left out and counted in `sampling.hot_tag_probe_failures`; with failures there, the hot tags may not be the hottest sampled, because a refused count is likely a large one.
+
+`common_neighbors` reads pairs of persons two hops apart, found with one query for each of `--pairs` persons. Queries that failed are counted in `sampling.person_pair_queries_failed`. The keys file records the method, the seed, and the degree of each hot tag.
 
 ### Latency matrix
 

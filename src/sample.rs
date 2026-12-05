@@ -442,6 +442,7 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
 
     // Person pairs two hops apart, so common-neighbour counts are not all zero.
     let mut person_pairs = Vec::new();
+    let mut person_pair_queries_failed = 0usize;
     for key in person_keys.iter().take(args.pairs) {
         let mut params = params_one("key", str_param(key.clone()));
         params.insert("self".to_string(), str_param(key.clone()));
@@ -452,11 +453,29 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
             "MATCH (p:Person {key: $key})-[:knows]-()-[:knows]-(o:Person) WHERE o.key <> $self RETURN o.key LIMIT 1",
             Some(params),
         )
-        .await
-        .unwrap_or_default();
-        if let Some(other) = rows.first().and_then(first_string) {
-            person_pairs.push([key.clone(), other]);
+        .await;
+        match rows {
+            // No row: this person has nobody two hops away, which is not a failure.
+            Ok(rows) => {
+                if let Some(other) = rows.first().and_then(first_string) {
+                    person_pairs.push([key.clone(), other]);
+                }
+            }
+            Err(err) => {
+                if person_pair_queries_failed == 0 {
+                    eprintln!("Pair query failed for {key}: {err:#}");
+                }
+                person_pair_queries_failed += 1;
+            }
         }
+    }
+    if person_pair_queries_failed > 0 {
+        eprintln!(
+            "warning: {person_pair_queries_failed} of {} pair queries failed; {} pairs were found. \
+             With too few pairs, common_neighbors reads persons who are not two hops apart.",
+            person_keys.len().min(args.pairs),
+            person_pairs.len()
+        );
     }
 
     let sampled = SampledKeys {
@@ -481,6 +500,7 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
             hot_tag_probe_failures,
             person_keys_checked: checked,
             person_keys_missing: missing,
+            person_pair_queries_failed,
         }),
         run: Some(RunMetadata::new(conn.probe_http_protocol().await)),
     };

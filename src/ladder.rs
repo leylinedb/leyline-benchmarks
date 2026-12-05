@@ -443,7 +443,8 @@ pub fn arrival_offsets(
     process: ArrivalProcess,
     seed: u64,
 ) -> Vec<Duration> {
-    if rate <= 0.0 || stage_seconds == 0 {
+    // A rate that is not a number would never reach the end of the window.
+    if !rate.is_finite() || rate <= 0.0 || stage_seconds == 0 {
         return Vec::new();
     }
     let window = stage_seconds as f64;
@@ -1126,10 +1127,33 @@ fn utc(at: chrono::DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Refuse rates no stage can run at, before any request is sent: every rate
+/// must be a finite number that is not negative, and each stage needs one
+/// above zero. `nan` and `inf` parse as numbers, so they are named here.
+fn validate_stage_rates(stages: &[(f64, f64, f64)]) -> Result<()> {
+    if stages.is_empty() {
+        bail!("no stage to run: give at least one rate");
+    }
+    for (index, (read, sync, queued)) in stages.iter().enumerate() {
+        for rate in [read, sync, queued] {
+            if !rate.is_finite() || *rate < 0.0 {
+                bail!(
+                    "stage {}: {rate} is not a usable rate; give a number of requests per second, zero or more",
+                    index + 1
+                );
+            }
+        }
+        if read + sync + queued <= 0.0 {
+            bail!("stage {} has zero total rate", index + 1);
+        }
+    }
+    Ok(())
+}
+
 async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> {
     let total_rate = spec.read_rate + spec.sync_rate + spec.queued_rate;
-    if total_rate <= 0.0 {
-        bail!("stage {} has zero total rate", spec.index);
+    if !total_rate.is_finite() || total_rate <= 0.0 {
+        bail!("stage {} has no usable total rate", spec.index + 1);
     }
     let graph_id = env.keys.graph_id.as_str();
     let label = if spec.warmup {
@@ -1474,6 +1498,7 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
         WorkloadKind::Mixed => vec![(args.read_rate, args.sync_rate, args.queued_rate)],
     };
 
+    validate_stage_rates(&stage_specs)?;
     let planned_requests: u64 = stage_specs
         .iter()
         .map(|(r, s, q)| ((r + s + q) * args.stage_seconds as f64).round() as u64)
@@ -1851,6 +1876,26 @@ pub mod tests {
     fn degenerate_rates_offer_nothing() {
         assert!(arrival_offsets(0.0, 30, ArrivalProcess::Poisson, 1).is_empty());
         assert!(arrival_offsets(10.0, 0, ArrivalProcess::Fixed, 1).is_empty());
+        for process in [ArrivalProcess::Poisson, ArrivalProcess::Fixed] {
+            for rate in [f64::NAN, f64::INFINITY, -5.0] {
+                assert!(arrival_offsets(rate, 30, process, 1).is_empty(), "{rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn rates_that_are_not_numbers_are_refused_before_the_run() {
+        assert!(validate_stage_rates(&[(100.0, 0.0, 0.0), (0.0, 5.0, 2.5)]).is_ok());
+        // `--rates nan` and `--rates inf` parse as floats.
+        let parsed: f64 = "nan".parse().unwrap();
+        for bad in [parsed, f64::INFINITY, -1.0] {
+            let err = validate_stage_rates(&[(50.0, 0.0, 0.0), (bad, 0.0, 0.0)]).unwrap_err();
+            assert!(err.to_string().starts_with("stage 2:"), "{err}");
+            assert!(validate_stage_rates(&[(10.0, bad, 0.0)]).is_err());
+        }
+        let zero = validate_stage_rates(&[(0.0, 0.0, 0.0)]).unwrap_err();
+        assert!(zero.to_string().contains("zero total rate"), "{zero}");
+        assert!(validate_stage_rates(&[]).is_err());
     }
 
     // --- survivorship ---
