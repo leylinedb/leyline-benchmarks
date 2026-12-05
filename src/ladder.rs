@@ -1494,8 +1494,9 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
             .unwrap_or_else(|| "n/a".to_string())
     };
     eprintln!(
-        "  {label} ({total_rate:.0} req/s offered, {} arrivals): ok={} ({achieved:.1} req/s) err={} dropped={} p50={} p95={} p99={}",
+        "  {label} (target {total_rate:.0} req/s, {} arrivals, sent {:.1} req/s): ok={} ({achieved:.1} req/s) err={} dropped={} p50={} p95={} p99={}",
         env.arrival,
+        offered_rps(offered, spec.seconds),
         agg.completed_ok,
         agg.errors_total,
         dropped_client_cap,

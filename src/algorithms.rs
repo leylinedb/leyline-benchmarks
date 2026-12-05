@@ -316,6 +316,46 @@ pub fn connectivity_problem(
     }
 }
 
+/// What a run says about the connectivity of the graph.
+#[derive(Debug, PartialEq)]
+pub struct Connectivity {
+    /// Components per node, for any WCC run that reported a count.
+    pub component_ratio: Option<f64>,
+    /// The verdict, for a WCC over every edge type only.
+    pub connected: Option<bool>,
+    /// What makes the run unverified, if anything.
+    pub problem: Option<String>,
+}
+
+/// Judge connectivity from one run. Only a WCC over every edge type is judged:
+/// the check is about the whole graph, and with `--edge-type` every node that
+/// type does not touch is its own component, which says nothing about missing
+/// edges. The verdict and the problem come from this one place, so they agree.
+pub fn connectivity_of(
+    algo: &str,
+    edge_type: Option<&str>,
+    component_count: Option<u64>,
+    nodes_written: u64,
+    max_ratio: f64,
+) -> Connectivity {
+    if algo != "wcc" {
+        return Connectivity {
+            component_ratio: None,
+            connected: None,
+            problem: None,
+        };
+    }
+    let check = component_check(component_count, nodes_written, max_ratio);
+    let judged = edge_type.is_none();
+    Connectivity {
+        component_ratio: check.map(|(ratio, _)| ratio),
+        connected: check.filter(|_| judged).map(|(_, ok)| ok),
+        problem: judged
+            .then(|| connectivity_problem(component_count, nodes_written, max_ratio))
+            .flatten(),
+    }
+}
+
 fn first_count(rows: &[ResultRow]) -> Option<u64> {
     match rows.first()?.first()? {
         Some(ResultValue::Integer(n)) => Some((*n).max(0) as u64),
@@ -550,23 +590,14 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                 } else {
                     (None, None)
                 };
-                // The connectivity check is about the whole graph: with one
-                // edge type, every node that type does not touch is its own component.
-                let component = (algo == "wcc")
-                    .then(|| {
-                        component_check(component_count, nodes_written, args.max_component_ratio)
-                    })
-                    .flatten();
-                let connected = component
-                    .filter(|_| opts.edge_type.is_none())
-                    .map(|(_, ok)| ok);
-                if algo == "wcc" && opts.edge_type.is_none() {
-                    problems.extend(connectivity_problem(
-                        component_count,
-                        nodes_written,
-                        args.max_component_ratio,
-                    ));
-                }
+                let connectivity = connectivity_of(
+                    &algo,
+                    opts.edge_type.as_deref(),
+                    component_count,
+                    nodes_written,
+                    args.max_component_ratio,
+                );
+                problems.extend(connectivity.problem);
                 Some(WriteBackCheck {
                     property: result.property.clone(),
                     value_type: result.value_type.as_str().to_string(),
@@ -582,8 +613,8 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
                     bfs_source: opts.bfs_source.clone().filter(|_| algo == "bfs"),
                     bfs_reachable_query: bfs_query,
                     bfs_reachable_count: bfs_reachable,
-                    component_ratio: component.map(|(ratio, _)| ratio),
-                    connected,
+                    component_ratio: connectivity.component_ratio,
+                    connected: connectivity.connected,
                     verified: problems.is_empty(),
                     problems,
                 })
@@ -830,6 +861,44 @@ mod tests {
         assert!(ratio > 0.9 && !ok);
         assert_eq!(component_check(None, 10, 0.05), None);
         assert_eq!(component_check(Some(1), 0, 0.05), None);
+    }
+
+    #[test]
+    fn only_a_wcc_over_every_edge_type_is_judged_for_connectivity() {
+        let (split, nodes) = (Some(2_900_000), 3_181_724);
+        // Every edge type: most nodes alone means edges are missing.
+        let whole = connectivity_of("wcc", None, split, nodes, 0.05);
+        assert_eq!(whole.connected, Some(false));
+        assert!(whole.component_ratio.unwrap() > 0.9);
+        assert!(whole.problem.unwrap().contains("not connected"));
+        let joined = connectivity_of("wcc", None, Some(1), nodes, 0.05);
+        assert_eq!((joined.connected, joined.problem), (Some(true), None));
+
+        // One edge type: the ratio is reported, and it is no verdict and no problem.
+        let knows = connectivity_of("wcc", Some("knows"), split, nodes, 0.05);
+        assert!(knows.component_ratio.unwrap() > 0.9);
+        assert_eq!((knows.connected, knows.problem), (None, None));
+        // Not even a missing count is held against it.
+        let knows = connectivity_of("wcc", Some("knows"), None, nodes, 0.05);
+        assert_eq!((knows.connected, knows.problem), (None, None));
+
+        // Every edge type and no count: unverified, with no verdict.
+        let unchecked = connectivity_of("wcc", None, None, nodes, 0.05);
+        assert_eq!(unchecked.connected, None);
+        assert!(unchecked.problem.unwrap().contains("could not run"));
+
+        // Other algorithms are never judged, whatever their summary holds.
+        for algo in ["pagerank", "cdlp", "bfs", "lcc"] {
+            let other = connectivity_of(algo, None, split, nodes, 0.05);
+            assert_eq!(
+                other,
+                Connectivity {
+                    component_ratio: None,
+                    connected: None,
+                    problem: None
+                }
+            );
+        }
     }
 
     #[test]
