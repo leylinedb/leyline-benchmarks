@@ -962,6 +962,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "flate2",
  "hdrhistogram",
  "leylinedb",
  "rand 0.9.5",

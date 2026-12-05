@@ -12,6 +12,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
 hdrhistogram = "7"
 leylinedb = "0.1"
 rand = "0.9"

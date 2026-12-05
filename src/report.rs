@@ -11,8 +11,8 @@ use hdrhistogram::serialization::Deserializer;
 
 use crate::homepage::{HomepageArgs, run_homepage};
 use crate::ladder::{
-    ArrivalProcess, HistogramSummary, LadderReport, RetryCounts, StageCost, StageReport,
-    WriteAudit, achieved_ok_rps, offered_rps, queued_commit_tps, summarize_histogram,
+    ArrivalProcess, HistogramSummary, LadderReport, RetryCounts, SecondBucket, StageCost,
+    StageReport, WriteAudit, achieved_ok_rps, offered_rps, queued_commit_tps, summarize_histogram,
 };
 
 #[derive(Subcommand, Debug)]
@@ -267,6 +267,31 @@ pub fn merge_write_audits(audits: &[&WriteAudit]) -> Result<WriteAudit> {
     })
 }
 
+fn merge_timelines(slice: &[&StageReport]) -> Result<Vec<SecondBucket>> {
+    let mut by_second: BTreeMap<i64, Vec<&SecondBucket>> = BTreeMap::new();
+    for stage in slice {
+        for bucket in &stage.timeline {
+            by_second
+                .entry(bucket.epoch_second)
+                .or_default()
+                .push(bucket);
+        }
+    }
+    let mut merged = Vec::with_capacity(by_second.len());
+    for (epoch_second, buckets) in by_second {
+        merged.push(SecondBucket {
+            epoch_second,
+            completed_ok: buckets.iter().map(|b| b.completed_ok).sum(),
+            errors_total: buckets.iter().map(|b| b.errors_total).sum(),
+            read_units_total: buckets.iter().map(|b| b.read_units_total).sum(),
+            ok_latency_ms: merge_hist_opt(buckets.iter().map(|b| &b.ok_latency_ms))?,
+            server_exec_ms: merge_hist_opt(buckets.iter().map(|b| &b.server_exec_ms))?,
+            server_open_ms: merge_hist_opt(buckets.iter().map(|b| &b.server_open_ms))?,
+        });
+    }
+    Ok(merged)
+}
+
 fn merge_stage(index: usize, slice: &[&StageReport]) -> Result<StageReport> {
     let stage_seconds = slice[0].stage_seconds;
     let sum_f = |f: fn(&StageReport) -> f64| slice.iter().map(|s| f(s)).sum::<f64>();
@@ -341,6 +366,7 @@ fn merge_stage(index: usize, slice: &[&StageReport]) -> Result<StageReport> {
         server_open_ms: merge_hist_opt(slice.iter().map(|s| &s.server_open_ms))?,
         server_exec_ms: merge_hist_opt(slice.iter().map(|s| &s.server_exec_ms))?,
         dispatch_lag_ms: merge_hist_opt(slice.iter().map(|s| &s.dispatch_lag_ms))?,
+        timeline: merge_timelines(slice)?,
         write_audit,
     })
 }
@@ -569,6 +595,7 @@ mod tests {
             server_open_ms: None,
             server_exec_ms: hist(1..=100),
             dispatch_lag_ms: hist(1..=3),
+            timeline: Vec::new(),
             write_audit,
         }
     }
@@ -842,5 +869,62 @@ mod tests {
         assert_eq!(back.stages, original.stages);
         assert_eq!(back.run, original.run);
         assert!(json.contains("\"run\":{\"cli_version\""));
+    }
+
+    #[test]
+    fn merge_combines_per_second_timelines_by_epoch_second() {
+        let mut reports = pair();
+        reports[0].stages[0].timeline = vec![
+            SecondBucket {
+                epoch_second: 1_700_000_001,
+                completed_ok: 100,
+                errors_total: 1,
+                read_units_total: 250,
+                ok_latency_ms: hist(1..=100),
+                server_exec_ms: hist(1..=10),
+                server_open_ms: None,
+            },
+            SecondBucket {
+                epoch_second: 1_700_000_002,
+                completed_ok: 80,
+                errors_total: 0,
+                read_units_total: 200,
+                ok_latency_ms: hist(1..=80),
+                server_exec_ms: hist(1..=10),
+                server_open_ms: None,
+            },
+        ];
+        reports[1].stages[0].timeline = vec![
+            SecondBucket {
+                epoch_second: 1_700_000_001,
+                completed_ok: 120,
+                errors_total: 2,
+                read_units_total: 300,
+                ok_latency_ms: hist(1..=120),
+                server_exec_ms: hist(1..=10),
+                server_open_ms: None,
+            },
+            SecondBucket {
+                epoch_second: 1_700_000_003,
+                completed_ok: 90,
+                errors_total: 0,
+                read_units_total: 225,
+                ok_latency_ms: hist(1..=90),
+                server_exec_ms: hist(1..=10),
+                server_open_ms: None,
+            },
+        ];
+        let merged = merge_reports(&reports, 0.9).unwrap();
+        let tl = &merged.stages[0].timeline;
+        assert_eq!(tl.len(), 3);
+        assert_eq!(tl[0].epoch_second, 1_700_000_001);
+        assert_eq!(tl[0].completed_ok, 220);
+        assert_eq!(tl[0].errors_total, 3);
+        assert_eq!(tl[0].read_units_total, 550);
+        assert_eq!(tl[0].ok_latency_ms.as_ref().unwrap().count, 220);
+        assert_eq!(tl[1].epoch_second, 1_700_000_002);
+        assert_eq!(tl[1].completed_ok, 80);
+        assert_eq!(tl[2].epoch_second, 1_700_000_003);
+        assert_eq!(tl[2].completed_ok, 90);
     }
 }

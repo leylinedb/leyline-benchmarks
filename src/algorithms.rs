@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use leylinedb::{
     EstimateQueryInput, ExecuteQueryInput, GetGraphInput, GraphReadView, LeylineClient,
@@ -222,6 +222,8 @@ pub struct WriteBackCheck {
 #[derive(Serialize)]
 pub struct AlgorithmRunReport {
     pub algorithm: String,
+    pub started_at_utc: String,
+    pub ended_at_utc: String,
     pub options: AlgorithmOptions,
     pub job: JobOutcome,
     pub wall_seconds: f64,
@@ -668,6 +670,7 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
         };
 
         eprintln!("Running {algo}...");
+        let started_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let (job, data) = run_query_job(
             &client,
             org,
@@ -677,6 +680,7 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
             Duration::from_secs(args.timeout_seconds),
         )
         .await;
+        let ended_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let summary = data.as_ref().and_then(|j| j.summary.value());
         let completed_iterations =
             summary.and_then(|s| s.completed_iterations.value().map(|v| (*v).max(0) as u64));
@@ -785,6 +789,8 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
 
         let run = AlgorithmRunReport {
             algorithm: algo.clone(),
+            started_at_utc,
+            ended_at_utc,
             options: opts.clone(),
             wall_seconds: job.wall_ms / 1000.0,
             poll_seconds: args.poll_seconds.max(1),
