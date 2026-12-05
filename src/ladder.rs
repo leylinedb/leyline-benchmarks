@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use clap::{Args, ValueEnum};
 use hdrhistogram::Histogram;
 use hdrhistogram::serialization::{Serializer, V2Serializer};
@@ -14,14 +14,23 @@ use leylinedb::{
     ExecuteQueryInput, GetWriteInput, GraphReadView, LeylineClient, QueryExecutionMode,
     ResultValue, WriteStatus,
 };
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::client::{ConnectionConfig, classify_error};
+use crate::client::{ConnectionConfig, ErrorDetail, call_failed, describe_error};
 use crate::import::write_json_file;
-use crate::queries::{SampledKeys, int_param, params_one, str_param};
+use crate::meta::RunMetadata;
+use crate::pricing::{QueryUsage, RateCard};
+use crate::queries::{
+    LADDER_HOP1, LADDER_HUB, LADDER_POINT, SampledKeys, int_param, params_one, str_param,
+};
+
+const WRITE_INCREMENT: &str = "MATCH (c:BenchCounter {key: $key}) SET c.count = c.count + 1";
+const HIST_MAX_US: u64 = 3_600_000_000;
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -30,10 +39,20 @@ pub enum WorkloadKind {
     Read,
     /// Synchronous counter increments with exact post-stage reconciliation.
     SyncWrite,
-    /// Queued counter increments with async drain tracking and exact reconciliation.
+    /// Queued counter increments with commit tracking and exact reconciliation.
     QueuedWrite,
     /// Simultaneous reads + sync writes + queued writes on the same graph.
     Mixed,
+}
+
+/// How request send times are spaced within a stage.
+#[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArrivalProcess {
+    /// Exponential gaps with mean `1/rate`: independent callers, with bursts.
+    Poisson,
+    /// One request every `1/rate` seconds: the smoothest possible load.
+    Fixed,
 }
 
 #[derive(Args, Debug)]
@@ -70,6 +89,14 @@ pub struct LadderArgs {
     #[arg(long, default_value_t = 5)]
     pub warmup_seconds: u64,
 
+    /// Arrival process: `poisson` (seeded exponential gaps) or `fixed` (even spacing).
+    #[arg(long, value_enum, default_value_t = ArrivalProcess::Poisson)]
+    pub arrival: ArrivalProcess,
+
+    /// Seed for arrival times, operation mix and key choice.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+
     /// Maximum in-flight HTTP requests before an offered arrival is counted as dropped.
     #[arg(long, default_value_t = 512)]
     pub max_in_flight: usize,
@@ -77,6 +104,19 @@ pub struct LadderArgs {
     /// Number of counter nodes to spread write load across (set to 1 for pure hot-key contention).
     #[arg(long, default_value_t = 16)]
     pub write_counters: usize,
+
+    /// Times a write is sent again, with the same client token, after a
+    /// temporary conflict such as `materializationPending`.
+    #[arg(long, default_value_t = 3)]
+    pub write_retries: u32,
+
+    /// Milliseconds between polls of accepted queued writes while a stage runs.
+    #[arg(long, default_value_t = 100)]
+    pub poll_interval_ms: u64,
+
+    /// Concurrent `GetWrite` calls the poller may have in flight.
+    #[arg(long, default_value_t = 16)]
+    pub poll_concurrency: usize,
 
     /// Hard safety ceiling on total offered requests across all stages.
     #[arg(long, default_value_t = 500_000)]
@@ -90,131 +130,253 @@ pub struct LadderArgs {
     #[arg(long, default_value_t = 30)]
     pub request_timeout_seconds: u64,
 
+    /// A name for this load generator in a multi-worker run. It is mixed into
+    /// the seed, so give every worker a different one.
+    #[arg(long)]
+    pub worker_id: Option<String>,
+
     /// Output path for the ladder JSON report.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HistogramSummary {
     pub count: u64,
     pub min_ms: f64,
+    pub mean_ms: f64,
+    pub stddev_ms: f64,
     pub p50_ms: f64,
-    pub p90_ms: f64,
-    pub p95_ms: f64,
-    pub p99_ms: f64,
+    /// A percentile is absent while the sample is too small for it to differ
+    /// from the maximum: p90 below 10 values, p95 below 20, p99 below 100.
+    pub p90_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
     pub max_ms: f64,
     /// Base64-encoded HdrHistogram V2 (in microseconds) for exact multi-worker merging.
     pub hdr_v2_base64: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One counter node's expected and observed increments.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CounterAudit {
+    pub key: String,
+    pub sync_acked: u64,
+    pub queued_succeeded: u64,
+    /// Increments known to be committed: `sync_acked + queued_succeeded`.
+    pub expected: u64,
+    /// Writes to this counter whose outcome is not known: a failed request
+    /// that may have committed, or a queued write still pending.
+    pub unknown_outcomes: u64,
+    pub observed: u64,
+    /// `observed - expected`.
+    pub delta: i64,
+    /// `expected <= observed <= expected + unknown_outcomes`.
+    pub within_bounds: bool,
+}
+
+/// How often writes were sent again under their original client token.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetryCounts {
+    /// Write requests that needed at least one retry.
+    pub requests_retried: u64,
+    /// Retry sends in total, beyond each request's first attempt.
+    pub retry_attempts: u64,
+    /// Retried requests that then succeeded.
+    pub retried_ok: u64,
+    /// Requests still refused after every retry.
+    pub retries_exhausted: u64,
+    /// Responses marked `replayed`: the retry found its first attempt committed.
+    pub replayed_responses: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WriteAudit {
     pub counters_seeded: usize,
     pub sync_acked: u64,
     pub queued_accepted: u64,
     pub queued_succeeded: u64,
     pub queued_rejected: u64,
+    pub queued_rejection_reasons: BTreeMap<String, u64>,
     pub queued_still_pending: u64,
+    /// Failed write requests that may nevertheless have committed.
+    pub write_outcome_unknown: u64,
+    /// Accepted queued writes not yet committed when the stage's last response arrived.
+    pub backlog_at_stage_end: u64,
+    /// Time from the stage's last response until that backlog was committed.
+    /// It is not a commit lag: see the two lag members.
     pub drain_seconds: f64,
     pub queued_commit_tps: Option<f64>,
-    pub queued_lag_ms: Option<HistogramSummary>,
+    /// Commit lag by the service's own clock. Absent: `GetWrite` returns no
+    /// accept or commit time in this API version.
+    pub queued_commit_lag_ms: Option<HistogramSummary>,
+    pub queued_commit_lag_note: String,
+    /// From the accept response to the first `GetWrite` that reported
+    /// `succeeded`, polled while the stage ran. It overstates the true lag by
+    /// at most one poll gap (`poll_gap_ms`).
+    pub queued_visibility_lag_ms: Option<HistogramSummary>,
+    /// Time between two successive polls of the same pending write.
+    pub poll_gap_ms: Option<HistogramSummary>,
+    pub poll_interval_ms: u64,
+    pub retries: RetryCounts,
     pub expected_counter_sum: u64,
     pub observed_counter_sum: u64,
+    /// Every counter holds exactly its committed increments, and no write's outcome is unknown.
     pub exact_match: bool,
+    /// Every counter is within the range its unknown outcomes allow.
+    pub within_unknown_bounds: bool,
+    pub counters: Vec<CounterAudit>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Write units one counter increment meters: it sets one property of one node.
+pub const WRITE_UNITS_PER_INCREMENT: u64 = 1;
+
+/// What a stage's successful requests metered, priced at the published rates.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StageCost {
+    pub read_requests_ok: u64,
+    /// Synchronous writes acknowledged plus queued writes accepted.
+    pub write_requests_ok: u64,
+    pub read_units_from_reads: u64,
+    /// Read units of writes: from the response of a synchronous write, from
+    /// `GetWrite` for a queued one.
+    pub read_units_from_writes: u64,
+    /// From `GetWrite` where it reports them; otherwise one per committed increment.
+    pub write_units: u64,
+    pub avg_read_units_per_read: Option<f64>,
+    pub estimated_customer_read_usd: f64,
+    pub estimated_customer_write_usd: f64,
+    pub estimated_read_cost_per_million_usd: Option<f64>,
+    pub estimated_write_cost_per_million_usd: Option<f64>,
+    /// Over reads and writes together, in the proportions the stage sent them.
+    pub estimated_query_cost_per_million_usd: Option<f64>,
+}
+
+impl StageCost {
+    pub fn from_counts(
+        read_requests_ok: u64,
+        read_units_from_reads: u64,
+        write_requests_ok: u64,
+        read_units_from_writes: u64,
+        write_units: u64,
+    ) -> Self {
+        let reads = QueryUsage {
+            read_requests: read_requests_ok,
+            read_units: read_units_from_reads,
+            ..QueryUsage::default()
+        };
+        let writes = QueryUsage {
+            write_requests: write_requests_ok,
+            read_units: read_units_from_writes,
+            write_units,
+            ..QueryUsage::default()
+        };
+        let all = QueryUsage {
+            read_requests: read_requests_ok,
+            write_requests: write_requests_ok,
+            read_units: read_units_from_reads + read_units_from_writes,
+            write_units,
+        };
+        Self {
+            read_requests_ok,
+            write_requests_ok,
+            read_units_from_reads,
+            read_units_from_writes,
+            write_units,
+            avg_read_units_per_read: (read_requests_ok > 0)
+                .then(|| read_units_from_reads as f64 / read_requests_ok as f64),
+            estimated_customer_read_usd: reads.usd(),
+            estimated_customer_write_usd: writes.usd(),
+            estimated_read_cost_per_million_usd: reads.usd_per_million_requests(),
+            estimated_write_cost_per_million_usd: writes.usd_per_million_requests(),
+            estimated_query_cost_per_million_usd: all.usd_per_million_requests(),
+        }
+    }
+
+    /// The cost of several workers' stages together, from their summed counts.
+    pub fn merged<'a>(parts: impl Iterator<Item = &'a StageCost>) -> Self {
+        let mut sum = [0u64; 5];
+        for part in parts {
+            sum[0] += part.read_requests_ok;
+            sum[1] += part.read_units_from_reads;
+            sum[2] += part.write_requests_ok;
+            sum[3] += part.read_units_from_writes;
+            sum[4] += part.write_units;
+        }
+        Self::from_counts(sum[0], sum[1], sum[2], sum[3], sum[4])
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StageReport {
     pub stage_index: usize,
+    /// When the stage's first request was due and when its load window closed.
+    pub started_at_utc: String,
+    pub ended_at_utc: String,
     pub offered_rate: f64,
     pub read_rate: f64,
     pub sync_rate: f64,
     pub queued_rate: f64,
     pub stage_seconds: u64,
+    /// Seconds until the last response arrived, the tail after the window included.
+    pub elapsed_seconds: f64,
     pub offered: u64,
     pub dropped_client_cap: u64,
     pub completed_ok: u64,
     pub errors_total: u64,
+    /// `completed_ok / stage_seconds`: requests offered inside the window that succeeded.
     pub achieved_ok_rps: f64,
     pub error_counts: BTreeMap<String, u64>,
+    /// Read units of every successful request, reads and writes together.
     pub read_units_total: u64,
-    pub client_latency_ms: Option<HistogramSummary>,
+    /// What the stage's successful requests metered, and what that costs.
+    pub cost: StageCost,
+    /// List price of a million requests in this stage's own mix of reads and
+    /// writes: the request charges plus the read and write units they metered.
+    pub estimated_query_cost_per_million_usd: Option<f64>,
+    /// Latency of requests that succeeded.
+    pub ok_latency_ms: Option<HistogramSummary>,
+    /// Latency of requests that failed, so a slow failure is not invisible.
+    pub error_latency_ms: Option<HistogramSummary>,
+    /// Latency of every request sent, succeeded or failed.
+    pub all_attempts_latency_ms: Option<HistogramSummary>,
     pub read_latency_ms: Option<HistogramSummary>,
     pub sync_write_latency_ms: Option<HistogramSummary>,
     pub queued_accept_latency_ms: Option<HistogramSummary>,
     pub server_open_ms: Option<HistogramSummary>,
     pub server_exec_ms: Option<HistogramSummary>,
+    /// How late the load generator sent each request against its schedule. A
+    /// large value means the client, not the service, was the bottleneck.
+    pub dispatch_lag_ms: Option<HistogramSummary>,
     pub write_audit: Option<WriteAudit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LadderReport {
+    pub run: RunMetadata,
     pub recorded_at_utc: String,
     pub endpoint: String,
     pub graph_id: String,
     pub scale: String,
     pub mode: WorkloadKind,
+    pub arrival: ArrivalProcess,
+    /// The `--seed` given.
+    pub seed: u64,
+    /// The seed arrivals were drawn from: `seed` mixed with `--worker-id`, so
+    /// the workers of one run do not all send at the same instants.
+    pub effective_seed: u64,
+    pub worker_ids: Vec<String>,
     pub max_in_flight: usize,
+    pub rate_card: RateCard,
     pub stages: Vec<StageReport>,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum OpKind {
-    ReadPoint,
-    ReadHop1,
-    ReadHub,
-    SyncWrite,
-    QueuedWrite,
+pub fn new_histogram() -> Histogram<u64> {
+    Histogram::<u64>::new_with_bounds(1, HIST_MAX_US, 3).expect("valid histogram bounds")
 }
 
-struct StageMetrics {
-    offered: AtomicU64,
-    dropped_client_cap: AtomicU64,
-    completed_ok: AtomicU64,
-    errors_total: AtomicU64,
-    read_units_total: AtomicU64,
-    sync_acked: AtomicU64,
-    queued_accepted: AtomicU64,
-    inner: Mutex<StageHistograms>,
-}
-
-struct StageHistograms {
-    all_us: Histogram<u64>,
-    read_us: Histogram<u64>,
-    sync_us: Histogram<u64>,
-    queued_accept_us: Histogram<u64>,
-    server_open_us: Histogram<u64>,
-    server_exec_us: Histogram<u64>,
-    error_counts: BTreeMap<String, u64>,
-    queued_writes: Vec<(String, Instant)>,
-    max_generation: u64,
-}
-
-impl StageMetrics {
-    fn new() -> Result<Self> {
-        let mk = || Histogram::<u64>::new_with_bounds(1, 600_000_000, 3);
-        Ok(Self {
-            offered: AtomicU64::new(0),
-            dropped_client_cap: AtomicU64::new(0),
-            completed_ok: AtomicU64::new(0),
-            errors_total: AtomicU64::new(0),
-            read_units_total: AtomicU64::new(0),
-            sync_acked: AtomicU64::new(0),
-            queued_accepted: AtomicU64::new(0),
-            inner: Mutex::new(StageHistograms {
-                all_us: mk()?,
-                read_us: mk()?,
-                sync_us: mk()?,
-                queued_accept_us: mk()?,
-                server_open_us: mk()?,
-                server_exec_us: mk()?,
-                error_counts: BTreeMap::new(),
-                queued_writes: Vec::new(),
-                max_generation: 0,
-            }),
-        })
-    }
+fn record_us(hist: &mut Histogram<u64>, micros: u128) {
+    let _ = hist.record(micros.clamp(1, HIST_MAX_US as u128) as u64);
 }
 
 pub fn summarize_histogram(h: &Histogram<u64>) -> Option<HistogramSummary> {
@@ -224,16 +386,535 @@ pub fn summarize_histogram(h: &Histogram<u64>) -> Option<HistogramSummary> {
     let mut bytes = Vec::new();
     let _ = V2Serializer::new().serialize(h, &mut bytes);
     let hdr_v2_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let quantile = |q: f64, min_count: u64| {
+        (h.len() >= min_count).then(|| h.value_at_quantile(q) as f64 / 1000.0)
+    };
     Some(HistogramSummary {
         count: h.len(),
         min_ms: h.min() as f64 / 1000.0,
+        mean_ms: h.mean() / 1000.0,
+        stddev_ms: h.stdev() / 1000.0,
         p50_ms: h.value_at_quantile(0.50) as f64 / 1000.0,
-        p90_ms: h.value_at_quantile(0.90) as f64 / 1000.0,
-        p95_ms: h.value_at_quantile(0.95) as f64 / 1000.0,
-        p99_ms: h.value_at_quantile(0.99) as f64 / 1000.0,
+        p90_ms: quantile(0.90, 10),
+        p95_ms: quantile(0.95, 20),
+        p99_ms: quantile(0.99, 100),
         max_ms: h.max() as f64 / 1000.0,
         hdr_v2_base64,
     })
+}
+
+/// The seed one worker draws from. Workers given the same `--seed` and
+/// different `--worker-id`s get different, repeatable arrival times; without a
+/// worker id the seed is used as it is.
+pub fn effective_seed(seed: u64, worker_id: Option<&str>) -> u64 {
+    match worker_id {
+        None => seed,
+        // FNV-1a over the worker id.
+        Some(id) => id.bytes().fold(seed ^ 0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        }),
+    }
+}
+
+/// Successful requests per second of the load window. Requests offered in the
+/// window are counted even when they finish after it, and the divisor is the
+/// window itself, so the result can never exceed the rate that was offered.
+pub fn achieved_ok_rps(completed_ok: u64, stage_seconds: u64) -> f64 {
+    completed_ok as f64 / stage_seconds.max(1) as f64
+}
+
+/// The send time of every request of a stage, as an offset from its start.
+pub fn arrival_offsets(
+    rate: f64,
+    stage_seconds: u64,
+    process: ArrivalProcess,
+    seed: u64,
+) -> Vec<Duration> {
+    if rate <= 0.0 || stage_seconds == 0 {
+        return Vec::new();
+    }
+    let window = stage_seconds as f64;
+    match process {
+        ArrivalProcess::Fixed => {
+            let count = (rate * window).round() as u64;
+            (0..count)
+                .map(|i| Duration::from_secs_f64(i as f64 / rate))
+                .collect()
+        }
+        ArrivalProcess::Poisson => {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut offsets = Vec::with_capacity((rate * window * 1.1) as usize + 16);
+            let mut t = 0.0f64;
+            loop {
+                // Inverse-CDF draw from Exp(rate); `u` is in [0, 1).
+                let u: f64 = rng.random();
+                t += -(1.0 - u).ln() / rate;
+                if t >= window {
+                    break;
+                }
+                offsets.push(Duration::from_secs_f64(t));
+            }
+            offsets
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    ReadPoint,
+    ReadHop1,
+    ReadHub,
+    SyncWrite,
+    QueuedWrite,
+}
+
+impl OpKind {
+    fn is_write(self) -> bool {
+        matches!(self, OpKind::SyncWrite | OpKind::QueuedWrite)
+    }
+}
+
+/// What a write response told us about the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteAck {
+    /// Committed before the response.
+    Committed,
+    /// Accepted for later; a `GetWrite` poll reports its outcome.
+    Queued,
+}
+
+#[derive(Clone, Debug)]
+pub enum OpOutcome {
+    Ok {
+        read_units: u64,
+        server_exec_us: Option<u64>,
+        server_open_us: Option<u64>,
+        generation: Option<u64>,
+        replayed: bool,
+        write: Option<WriteAck>,
+    },
+    Err(ErrorDetail),
+}
+
+/// One finished request, sent from its task to the stage's aggregator.
+#[derive(Clone, Debug)]
+pub struct OpRecord {
+    pub op: OpKind,
+    /// The counter a write incremented.
+    pub counter: Option<usize>,
+    /// From the first send to the final outcome, retries included.
+    pub client_us: u64,
+    pub dispatch_lag_us: u64,
+    pub retries: u32,
+    pub outcome: OpOutcome,
+}
+
+/// Whether a refused write should be sent again under the same client token.
+pub fn retry_same_token(detail: &ErrorDetail) -> bool {
+    detail.status == Some(409)
+        && matches!(
+            detail.reason.as_deref(),
+            Some("materializationPending" | "concurrentModification" | "writeOutcomeUnknown")
+        )
+}
+
+/// Whether a failed write may nevertheless have been applied.
+pub fn write_outcome_unknown(detail: &ErrorDetail) -> bool {
+    match detail.status {
+        None => !matches!(detail.label.as_str(), "invalid_request" | "cancelled"),
+        Some(409) => matches!(
+            detail.reason.as_deref(),
+            Some("concurrentModification" | "writeOutcomeUnknown")
+        ),
+        Some(status) => status >= 500,
+    }
+}
+
+fn retry_delay(detail: &ErrorDetail, attempt: u32) -> Duration {
+    match detail.retry_after_seconds {
+        Some(secs) => Duration::from_secs(secs.min(5)),
+        None => Duration::from_millis((100u64 << attempt.min(5)).min(2_000)),
+    }
+}
+
+/// Send a write, and send it again with the same client token while the
+/// service answers with a temporary conflict. The token makes the retry
+/// idempotent: a first attempt that committed is replayed, not applied twice.
+/// Returns the final outcome and the number of retries.
+pub async fn send_with_idempotent_retry<T, F, Fut>(
+    client_token: &str,
+    max_retries: u32,
+    mut send: F,
+) -> (Result<T, ErrorDetail>, u32)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T, ErrorDetail>>,
+{
+    let mut retries = 0;
+    loop {
+        match send(client_token.to_string()).await {
+            Ok(value) => return (Ok(value), retries),
+            Err(detail) if retries < max_retries && retry_same_token(&detail) => {
+                tokio::time::sleep(retry_delay(&detail, retries)).await;
+                retries += 1;
+            }
+            Err(detail) => return (Err(detail), retries),
+        }
+    }
+}
+
+/// Everything one stage measured. Owned by a single aggregator task that
+/// receives finished requests over a channel, so request tasks never contend
+/// for a lock on the histograms.
+pub struct StageAggregate {
+    pub ok_us: Histogram<u64>,
+    pub error_us: Histogram<u64>,
+    pub all_us: Histogram<u64>,
+    pub read_us: Histogram<u64>,
+    pub sync_us: Histogram<u64>,
+    pub queued_accept_us: Histogram<u64>,
+    pub server_open_us: Histogram<u64>,
+    pub server_exec_us: Histogram<u64>,
+    pub dispatch_lag_us: Histogram<u64>,
+    pub error_counts: BTreeMap<String, u64>,
+    pub completed_ok: u64,
+    pub errors_total: u64,
+    pub read_units_total: u64,
+    pub read_requests_ok: u64,
+    pub read_units_from_reads: u64,
+    pub write_requests_ok: u64,
+    pub read_units_from_writes: u64,
+    pub max_generation: u64,
+    /// Per counter: synchronous increments acknowledged.
+    pub sync_acked: Vec<u64>,
+    /// Per counter: queued increments accepted.
+    pub queued_accepted: Vec<u64>,
+    /// Per counter: failed writes that may have committed.
+    pub unknown: Vec<u64>,
+    pub retries: RetryCounts,
+}
+
+impl StageAggregate {
+    pub fn new(counters: usize) -> Self {
+        Self {
+            ok_us: new_histogram(),
+            error_us: new_histogram(),
+            all_us: new_histogram(),
+            read_us: new_histogram(),
+            sync_us: new_histogram(),
+            queued_accept_us: new_histogram(),
+            server_open_us: new_histogram(),
+            server_exec_us: new_histogram(),
+            dispatch_lag_us: new_histogram(),
+            error_counts: BTreeMap::new(),
+            completed_ok: 0,
+            errors_total: 0,
+            read_units_total: 0,
+            read_requests_ok: 0,
+            read_units_from_reads: 0,
+            write_requests_ok: 0,
+            read_units_from_writes: 0,
+            max_generation: 0,
+            sync_acked: vec![0; counters],
+            queued_accepted: vec![0; counters],
+            unknown: vec![0; counters],
+            retries: RetryCounts::default(),
+        }
+    }
+
+    pub fn record(&mut self, rec: OpRecord) {
+        record_us(&mut self.all_us, rec.client_us as u128);
+        record_us(&mut self.dispatch_lag_us, rec.dispatch_lag_us as u128);
+        if rec.retries > 0 {
+            self.retries.requests_retried += 1;
+            self.retries.retry_attempts += rec.retries as u64;
+        }
+        match rec.outcome {
+            OpOutcome::Ok {
+                read_units,
+                server_exec_us,
+                server_open_us,
+                generation,
+                replayed,
+                write,
+            } => {
+                self.completed_ok += 1;
+                self.read_units_total += read_units;
+                record_us(&mut self.ok_us, rec.client_us as u128);
+                if let Some(us) = server_exec_us {
+                    record_us(&mut self.server_exec_us, us as u128);
+                }
+                if let Some(us) = server_open_us {
+                    record_us(&mut self.server_open_us, us as u128);
+                }
+                self.max_generation = self.max_generation.max(generation.unwrap_or(0));
+                if rec.retries > 0 {
+                    self.retries.retried_ok += 1;
+                }
+                if replayed {
+                    self.retries.replayed_responses += 1;
+                }
+                match rec.op {
+                    OpKind::ReadPoint | OpKind::ReadHop1 | OpKind::ReadHub => {
+                        record_us(&mut self.read_us, rec.client_us as u128);
+                        self.read_requests_ok += 1;
+                        self.read_units_from_reads += read_units;
+                    }
+                    OpKind::SyncWrite => {
+                        record_us(&mut self.sync_us, rec.client_us as u128);
+                        self.write_requests_ok += 1;
+                        self.read_units_from_writes += read_units;
+                    }
+                    OpKind::QueuedWrite => {
+                        record_us(&mut self.queued_accept_us, rec.client_us as u128);
+                        self.write_requests_ok += 1;
+                        self.read_units_from_writes += read_units;
+                    }
+                }
+                if let (Some(counter), Some(ack)) = (rec.counter, write) {
+                    match ack {
+                        WriteAck::Committed => self.sync_acked[counter] += 1,
+                        WriteAck::Queued => self.queued_accepted[counter] += 1,
+                    }
+                }
+            }
+            OpOutcome::Err(detail) => {
+                self.errors_total += 1;
+                record_us(&mut self.error_us, rec.client_us as u128);
+                *self.error_counts.entry(detail.count_key()).or_insert(0) += 1;
+                if rec.retries > 0 && retry_same_token(&detail) {
+                    self.retries.retries_exhausted += 1;
+                }
+                if rec.op.is_write()
+                    && write_outcome_unknown(&detail)
+                    && let Some(counter) = rec.counter
+                {
+                    self.unknown[counter] += 1;
+                }
+            }
+        }
+    }
+}
+
+/// An accepted queued write, handed to the poller the moment its response arrives.
+#[derive(Clone, Debug)]
+pub struct QueuedAccept {
+    pub write_id: String,
+    pub accepted_at: Instant,
+    pub counter: usize,
+}
+
+/// What one `GetWrite` poll showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observed {
+    Succeeded {
+        generation: Option<u64>,
+        /// The read and write units the write was billed, when `GetWrite` reports them.
+        usage: Option<(u64, u64)>,
+    },
+    Rejected {
+        reason: Option<String>,
+    },
+    /// Still queued, or the poll itself failed.
+    Pending,
+}
+
+struct PendingWrite {
+    accept: QueuedAccept,
+    last_polled: Option<Instant>,
+}
+
+/// What the poller learned about a stage's queued writes.
+pub struct QueuedOutcomes {
+    /// Per counter: queued increments seen committed.
+    pub succeeded: Vec<u64>,
+    /// Per counter: queued writes still pending when polling stopped.
+    pub still_pending: Vec<u64>,
+    pub rejected: u64,
+    pub rejection_reasons: BTreeMap<String, u64>,
+    pub visibility_lag_us: Histogram<u64>,
+    pub poll_gap_us: Histogram<u64>,
+    pub max_generation: u64,
+    pub backlog_at_stage_end: u64,
+    pub drain_seconds: f64,
+    /// Read and write units `GetWrite` reported for committed writes, and how
+    /// many writes it reported them for.
+    pub read_units: u64,
+    pub write_units: u64,
+    pub usage_reported: u64,
+}
+
+impl QueuedOutcomes {
+    fn new(counters: usize) -> Self {
+        Self {
+            succeeded: vec![0; counters],
+            still_pending: vec![0; counters],
+            rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            visibility_lag_us: new_histogram(),
+            poll_gap_us: new_histogram(),
+            max_generation: 0,
+            backlog_at_stage_end: 0,
+            drain_seconds: 0.0,
+            read_units: 0,
+            write_units: 0,
+            usage_reported: 0,
+        }
+    }
+
+    /// Apply one poll result. Returns whether the write is settled.
+    fn observe(&mut self, write: &mut PendingWrite, observed: Observed, at: Instant) -> bool {
+        match observed {
+            Observed::Succeeded { generation, usage } => {
+                let lag = at.saturating_duration_since(write.accept.accepted_at);
+                record_us(&mut self.visibility_lag_us, lag.as_micros());
+                self.succeeded[write.accept.counter] += 1;
+                if let Some((read_units, write_units)) = usage {
+                    self.read_units += read_units;
+                    self.write_units += write_units;
+                    self.usage_reported += 1;
+                }
+                self.max_generation = self.max_generation.max(generation.unwrap_or(0));
+                true
+            }
+            Observed::Rejected { reason } => {
+                self.rejected += 1;
+                *self
+                    .rejection_reasons
+                    .entry(reason.unwrap_or_else(|| "unspecified".to_string()))
+                    .or_insert(0) += 1;
+                true
+            }
+            Observed::Pending => {
+                if let Some(previous) = write.last_polled {
+                    record_us(
+                        &mut self.poll_gap_us,
+                        at.saturating_duration_since(previous).as_micros(),
+                    );
+                }
+                write.last_polled = Some(at);
+                false
+            }
+        }
+    }
+}
+
+/// Poll accepted queued writes while the stage is still sending.
+///
+/// Writes arrive on `accepted` as their responses come in, and each is polled
+/// about every `interval` until it settles, so the lag recorded for a write is
+/// the time it took to commit, not the time left in the stage. When the
+/// channel closes, the stage has had its last response: whatever is still
+/// pending then is the backlog, and `drain_seconds` times only that.
+pub async fn poll_queued_writes<F, Fut>(
+    mut accepted: mpsc::UnboundedReceiver<QueuedAccept>,
+    status: F,
+    counters: usize,
+    interval: Duration,
+    concurrency: usize,
+    drain_timeout: Duration,
+) -> QueuedOutcomes
+where
+    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Observed> + Send + 'static,
+{
+    let mut out = QueuedOutcomes::new(counters);
+    let mut pending: Vec<PendingWrite> = Vec::new();
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut drain_started: Option<Instant> = None;
+
+    loop {
+        let mut closed = false;
+        loop {
+            match accepted.try_recv() {
+                Ok(accept) => pending.push(PendingWrite {
+                    accept,
+                    last_polled: None,
+                }),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed && drain_started.is_none() {
+            drain_started = Some(Instant::now());
+            out.backlog_at_stage_end = pending.len() as u64;
+        }
+        if let Some(started) = drain_started
+            && (pending.is_empty() || started.elapsed() >= drain_timeout)
+        {
+            if out.backlog_at_stage_end > 0 {
+                out.drain_seconds = started.elapsed().as_secs_f64();
+            }
+            break;
+        }
+        if pending.is_empty() {
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+
+        let cycle_started = Instant::now();
+        let mut polls = JoinSet::new();
+        for write in pending.drain(..) {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
+            let status = status.clone();
+            polls.spawn(async move {
+                let _permit = permit;
+                let observed = status(write.accept.write_id.clone()).await;
+                (write, observed, Instant::now())
+            });
+        }
+        while let Some(joined) = polls.join_next().await {
+            let Ok((mut write, observed, at)) = joined else {
+                continue;
+            };
+            if !out.observe(&mut write, observed, at) {
+                pending.push(write);
+            }
+        }
+        let spent = cycle_started.elapsed();
+        if spent < interval {
+            tokio::time::sleep(interval - spent).await;
+        }
+    }
+
+    for write in &pending {
+        out.still_pending[write.accept.counter] += 1;
+    }
+    out
+}
+
+/// Compare each counter with the increments known to have committed. One sum
+/// over all counters would let a lost increment on one hide behind a doubled
+/// increment on another.
+pub fn audit_counters(
+    keys: &[String],
+    sync_acked: &[u64],
+    queued_succeeded: &[u64],
+    unknown_outcomes: &[u64],
+    observed: &[u64],
+) -> Vec<CounterAudit> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let expected = sync_acked[i] + queued_succeeded[i];
+            let unknown = unknown_outcomes[i];
+            CounterAudit {
+                key: key.clone(),
+                sync_acked: sync_acked[i],
+                queued_succeeded: queued_succeeded[i],
+                expected,
+                unknown_outcomes: unknown,
+                observed: observed[i],
+                delta: observed[i] as i64 - expected as i64,
+                within_bounds: observed[i] >= expected && observed[i] <= expected + unknown,
+            }
+        })
+        .collect()
 }
 
 async fn seed_counters(
@@ -260,20 +941,21 @@ async fn seed_counters(
                     .build()?,
             )
             .await
-            .with_context(|| format!("failed to seed counter {key}"))?;
+            .map_err(|err| call_failed("seeding a counter", &err))
+            .with_context(|| format!("counter {key}"))?;
         keys.push(key);
     }
     Ok(keys)
 }
 
-async fn read_counter_sum(
+async fn read_counters(
     client: &LeylineClient,
     org_id: &str,
     graph_id: &str,
     counter_keys: &[String],
     min_generation: u64,
-) -> Result<u64> {
-    let mut total = 0u64;
+) -> Result<Vec<u64>> {
+    let mut values = Vec::with_capacity(counter_keys.len());
     for key in counter_keys {
         let mut builder = ExecuteQueryInput::builder()
             .organization_id(org_id.to_string())
@@ -283,102 +965,18 @@ async fn read_counter_sum(
         if min_generation > 0 {
             builder = builder.read_view(GraphReadView::AtLeastGeneration(min_generation as i64));
         }
-        let out = client.execute_query(builder.build()?).await?;
-        for row in out.rows {
-            if let Some(Some(ResultValue::Integer(n))) = row.first() {
-                total += (*n).max(0) as u64;
-            }
-        }
+        let out = client
+            .execute_query(builder.build()?)
+            .await
+            .map_err(|err| call_failed("reading a counter", &err))
+            .with_context(|| format!("counter {key}"))?;
+        let value = match out.rows.first().and_then(|row| row.first()) {
+            Some(Some(ResultValue::Integer(n))) => (*n).max(0) as u64,
+            _ => bail!("counter {key} is missing from the graph"),
+        };
+        values.push(value);
     }
-    Ok(total)
-}
-
-async fn drain_queued_writes(
-    client: &LeylineClient,
-    org_id: &str,
-    graph_id: &str,
-    queued_writes: &[(String, Instant)],
-    timeout_secs: u64,
-) -> Result<(u64, u64, u64, f64, Option<HistogramSummary>, u64)> {
-    if queued_writes.is_empty() {
-        return Ok((0, 0, 0, 0.0, None, 0));
-    }
-
-    let drain_start = Instant::now();
-    let deadline = drain_start + Duration::from_secs(timeout_secs);
-    let mut pending: Vec<(String, Instant)> = queued_writes.to_vec();
-    let mut succeeded = 0u64;
-    let mut rejected = 0u64;
-    let mut max_gen = 0u64;
-    let mut lag_hist = Histogram::<u64>::new_with_bounds(1, 3_600_000_000, 3)?;
-
-    let poll_sem = Arc::new(Semaphore::new(32));
-    while !pending.is_empty() && Instant::now() < deadline {
-        let mut next_pending = Vec::new();
-        let mut handles = Vec::with_capacity(pending.len());
-        for (write_id, accepted_at) in pending.drain(..) {
-            let permit = poll_sem.clone().acquire_owned().await?;
-            let c = client.clone();
-            let org = org_id.to_string();
-            let gid = graph_id.to_string();
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                let res = c
-                    .get_write(
-                        GetWriteInput::builder()
-                            .organization_id(org)
-                            .graph_id(gid)
-                            .write_id(write_id.clone())
-                            .build()
-                            .unwrap(),
-                    )
-                    .await;
-                (write_id, accepted_at, res)
-            }));
-        }
-
-        for h in handles {
-            let (write_id, accepted_at, res) = h.await?;
-            match res {
-                Ok(out) => match out.write.status {
-                    WriteStatus::Succeeded => {
-                        succeeded += 1;
-                        let lag_us =
-                            accepted_at.elapsed().as_micros().clamp(1, 3_600_000_000) as u64;
-                        let _ = lag_hist.record(lag_us);
-                        if let Some(g) = out.write.generation.value().copied() {
-                            max_gen = max_gen.max(g as u64);
-                        }
-                    }
-                    WriteStatus::Rejected => {
-                        rejected += 1;
-                    }
-                    _ => {
-                        next_pending.push((write_id, accepted_at));
-                    }
-                },
-                Err(_) => {
-                    next_pending.push((write_id, accepted_at));
-                }
-            }
-        }
-
-        pending = next_pending;
-        if !pending.is_empty() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-
-    let drain_secs = drain_start.elapsed().as_secs_f64();
-    let still_pending = pending.len() as u64;
-    Ok((
-        succeeded,
-        rejected,
-        still_pending,
-        drain_secs,
-        summarize_histogram(&lag_hist),
-        max_gen,
-    ))
+    Ok(values)
 }
 
 fn pick_read_op(rng: &mut impl Rng) -> OpKind {
@@ -392,340 +990,454 @@ fn pick_read_op(rng: &mut impl Rng) -> OpKind {
     }
 }
 
+struct OpPlan {
+    op: OpKind,
+    key: String,
+    counter: Option<usize>,
+    dispatch_lag_us: u64,
+}
+
 async fn execute_one_op(
     client: LeylineClient,
     org_id: String,
     graph_id: String,
-    op: OpKind,
-    key: String,
-    metrics: Arc<StageMetrics>,
+    plan: OpPlan,
+    write_retries: u32,
+    records: mpsc::UnboundedSender<OpRecord>,
+    queued: mpsc::UnboundedSender<QueuedAccept>,
 ) {
-    let (cypher, mode, token) = match op {
-        OpKind::ReadPoint => (
-            "MATCH (p:Person {key: $key}) RETURN p.firstName, p.lastName",
-            QueryExecutionMode::Synchronous,
-            None,
-        ),
-        OpKind::ReadHop1 => (
-            "MATCH (p:Person {key: $key})-[:knows]->(f:Person) RETURN f.firstName LIMIT 50",
-            QueryExecutionMode::Synchronous,
-            None,
-        ),
-        OpKind::ReadHub => (
-            "MATCH (t:Tag {key: $key})<-[:hasTag]-(m) RETURN count(m)",
-            QueryExecutionMode::Synchronous,
-            None,
-        ),
-        OpKind::SyncWrite => (
-            "MATCH (c:BenchCounter {key: $key}) SET c.count = c.count + 1",
-            QueryExecutionMode::Synchronous,
-            Some(Uuid::new_v4().to_string()),
-        ),
-        OpKind::QueuedWrite => (
-            "MATCH (c:BenchCounter {key: $key}) SET c.count = c.count + 1",
-            QueryExecutionMode::Queued,
-            Some(Uuid::new_v4().to_string()),
-        ),
+    let (cypher, mode) = match plan.op {
+        OpKind::ReadPoint => (LADDER_POINT, QueryExecutionMode::Synchronous),
+        OpKind::ReadHop1 => (LADDER_HOP1, QueryExecutionMode::Synchronous),
+        OpKind::ReadHub => (LADDER_HUB, QueryExecutionMode::Synchronous),
+        OpKind::SyncWrite => (WRITE_INCREMENT, QueryExecutionMode::Synchronous),
+        OpKind::QueuedWrite => (WRITE_INCREMENT, QueryExecutionMode::Queued),
     };
-
-    let mut builder = ExecuteQueryInput::builder()
-        .organization_id(org_id)
-        .graph_id(graph_id)
-        .query(cypher.to_string())
-        .parameters(params_one("key", str_param(key)))
-        .execution_mode(mode);
-    if let Some(tok) = token {
-        builder = builder.client_token(tok);
-    }
-    let Ok(input) = builder.build() else {
-        metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-        return;
+    let is_write = plan.op.is_write();
+    let send = |token: String| {
+        let client = client.clone();
+        let mut builder = ExecuteQueryInput::builder()
+            .organization_id(org_id.clone())
+            .graph_id(graph_id.clone())
+            .query(cypher.to_string())
+            .parameters(params_one("key", str_param(plan.key.clone())))
+            .execution_mode(mode.clone());
+        if is_write {
+            builder = builder.client_token(token);
+        }
+        async move {
+            let input = builder.build().map_err(|e| ErrorDetail {
+                label: "invalid_request".to_string(),
+                message: Some(e.to_string()),
+                ..ErrorDetail::default()
+            })?;
+            client
+                .execute_query(input)
+                .await
+                .map_err(|err| describe_error(&err))
+        }
     };
 
     let started = Instant::now();
-    match client.execute_query(input).await {
+    let token = Uuid::new_v4().to_string();
+    let (result, retries) =
+        send_with_idempotent_retry(&token, if is_write { write_retries } else { 0 }, send).await;
+    let client_us = started.elapsed().as_micros().clamp(1, HIST_MAX_US as u128) as u64;
+
+    let outcome = match result {
         Ok(out) => {
-            let elapsed_us = started.elapsed().as_micros().clamp(1, 600_000_000) as u64;
-            metrics.completed_ok.fetch_add(1, Ordering::Relaxed);
-            if let Some(stats) = out.stats.value() {
-                metrics
-                    .read_units_total
-                    .fetch_add(stats.read_units.max(0) as u64, Ordering::Relaxed);
-            }
-
-            let mut guard = metrics.inner.lock().await;
-            let _ = guard.all_us.record(elapsed_us);
-            if let Some(stats) = out.stats.value() {
-                let exec_us = (stats.execution_time_microseconds.max(1) as u64).min(600_000_000);
-                let _ = guard.server_exec_us.record(exec_us);
-                if let Some(open_us) = stats.graph_open_time_microseconds.value().copied() {
-                    let _ = guard
-                        .server_open_us
-                        .record((open_us.max(1) as u64).min(600_000_000));
-                }
-            }
-            if let Some(g) = out.generation.value().copied() {
-                guard.max_generation = guard.max_generation.max(g as u64);
-            }
-
-            match op {
-                OpKind::ReadPoint | OpKind::ReadHop1 | OpKind::ReadHub => {
-                    let _ = guard.read_us.record(elapsed_us);
-                }
-                OpKind::SyncWrite => {
-                    let _ = guard.sync_us.record(elapsed_us);
-                    if matches!(out.execution_mode, QueryExecutionMode::Queued) {
-                        if let Some(wid) = out.write_id.value() {
-                            metrics.queued_accepted.fetch_add(1, Ordering::Relaxed);
-                            guard.queued_writes.push((wid.clone(), Instant::now()));
-                        }
-                    } else {
-                        metrics.sync_acked.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                OpKind::QueuedWrite => {
-                    let _ = guard.queued_accept_us.record(elapsed_us);
-                    if let Some(wid) = out.write_id.value() {
-                        metrics.queued_accepted.fetch_add(1, Ordering::Relaxed);
-                        guard.queued_writes.push((wid.clone(), Instant::now()));
-                    } else {
-                        metrics.sync_acked.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+            let stats = out.stats.value();
+            let write_id = out.write_id.value().cloned();
+            let write = if !is_write {
+                None
+            } else if let (Some(write_id), Some(counter)) = (write_id, plan.counter) {
+                // A write the service queued, whichever mode asked for it.
+                let _ = queued.send(QueuedAccept {
+                    write_id,
+                    accepted_at: Instant::now(),
+                    counter,
+                });
+                Some(WriteAck::Queued)
+            } else {
+                Some(WriteAck::Committed)
+            };
+            OpOutcome::Ok {
+                read_units: stats.map(|s| s.read_units.max(0) as u64).unwrap_or(0),
+                server_exec_us: stats.map(|s| s.execution_time_microseconds.max(1) as u64),
+                server_open_us: stats
+                    .and_then(|s| s.graph_open_time_microseconds.value().copied())
+                    .map(|us| us.max(1) as u64),
+                generation: out.generation.value().map(|g| (*g).max(0) as u64),
+                replayed: out.replayed.value().copied().unwrap_or(false),
+                write,
             }
         }
-        Err(err) => {
-            metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            let (_, label) = classify_error(&err);
-            let mut guard = metrics.inner.lock().await;
-            *guard.error_counts.entry(label).or_insert(0) += 1;
-        }
-    }
+        Err(detail) => OpOutcome::Err(detail),
+    };
+    let _ = records.send(OpRecord {
+        op: plan.op,
+        counter: plan.counter,
+        client_us,
+        dispatch_lag_us: plan.dispatch_lag_us,
+        retries,
+        outcome,
+    });
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_stage(
-    client: &LeylineClient,
-    audit_client: &LeylineClient,
-    org_id: &str,
-    keys: &SampledKeys,
-    stage_index: usize,
+/// The fixed settings of a ladder run.
+struct StageEnv<'a> {
+    client: &'a LeylineClient,
+    audit_client: &'a LeylineClient,
+    org_id: &'a str,
+    keys: &'a SampledKeys,
+    arrival: ArrivalProcess,
+    seed: u64,
+    max_in_flight: usize,
+    write_counters: usize,
+    write_retries: u32,
+    poll_interval: Duration,
+    poll_concurrency: usize,
+    drain_timeout: Duration,
+}
+
+struct StageSpec {
+    index: usize,
     read_rate: f64,
     sync_rate: f64,
     queued_rate: f64,
-    stage_seconds: u64,
-    max_in_flight: usize,
-    write_counters: usize,
-    drain_timeout_seconds: u64,
-) -> Result<StageReport> {
-    let total_rate = read_rate + sync_rate + queued_rate;
-    if total_rate <= 0.0 {
-        bail!("stage {stage_index} has zero total rate");
-    }
+    seconds: u64,
+    warmup: bool,
+}
 
-    let has_writes = sync_rate > 0.0 || queued_rate > 0.0;
-    let counter_prefix = format!("BenchLadder:{}-s{}", Utc::now().timestamp(), stage_index);
+fn utc(at: chrono::DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> {
+    let total_rate = spec.read_rate + spec.sync_rate + spec.queued_rate;
+    if total_rate <= 0.0 {
+        bail!("stage {} has zero total rate", spec.index);
+    }
+    let graph_id = env.keys.graph_id.as_str();
+    let label = if spec.warmup {
+        "Warmup".to_string()
+    } else {
+        format!("Stage {}", spec.index + 1)
+    };
+
+    let has_writes = spec.sync_rate > 0.0 || spec.queued_rate > 0.0;
     let counter_keys = if has_writes {
         eprintln!(
-            "  Stage {}: seeding {} write counter nodes...",
-            stage_index + 1,
-            write_counters
+            "  {label}: seeding {} write counter nodes...",
+            env.write_counters
+        );
+        let prefix = format!(
+            "BenchLadder:{}-{}-s{}",
+            Utc::now().timestamp(),
+            &Uuid::new_v4().simple().to_string()[..8],
+            spec.index
         );
         seed_counters(
-            audit_client,
-            org_id,
-            &keys.graph_id,
-            &counter_prefix,
-            write_counters,
+            env.audit_client,
+            env.org_id,
+            graph_id,
+            &prefix,
+            env.write_counters,
         )
         .await?
     } else {
         Vec::new()
     };
+    let counters = counter_keys.len();
 
-    let metrics = Arc::new(StageMetrics::new()?);
-    let sem = Arc::new(Semaphore::new(max_in_flight.max(1)));
-    let total_arrivals = (total_rate * stage_seconds as f64).round() as u64;
-    let interval = Duration::from_secs_f64(1.0 / total_rate);
+    let stage_seed = env.seed ^ ((spec.index as u64 + 1) << 32) ^ u64::from(spec.warmup);
+    let offsets = arrival_offsets(total_rate, spec.seconds, env.arrival, stage_seed);
+    let mut rng = StdRng::seed_from_u64(stage_seed.wrapping_add(1));
+
+    let (record_tx, mut record_rx) = mpsc::unbounded_channel::<OpRecord>();
+    let aggregator = tokio::spawn(async move {
+        let mut aggregate = StageAggregate::new(counters);
+        while let Some(record) = record_rx.recv().await {
+            aggregate.record(record);
+        }
+        aggregate
+    });
+
+    let (queued_tx, queued_rx) = mpsc::unbounded_channel::<QueuedAccept>();
+    let poller = {
+        let client = env.audit_client.clone();
+        let org = env.org_id.to_string();
+        let gid = graph_id.to_string();
+        let status = move |write_id: String| {
+            let client = client.clone();
+            let org = org.clone();
+            let gid = gid.clone();
+            async move {
+                let Ok(input) = GetWriteInput::builder()
+                    .organization_id(org)
+                    .graph_id(gid)
+                    .write_id(write_id)
+                    .build()
+                else {
+                    return Observed::Pending;
+                };
+                match client.get_write(input).await {
+                    Ok(out) => match out.write.status {
+                        WriteStatus::Succeeded => Observed::Succeeded {
+                            generation: out.write.generation.value().map(|g| (*g).max(0) as u64),
+                            usage: match (
+                                out.write.read_units.value(),
+                                out.write.write_units.value(),
+                            ) {
+                                (Some(read), Some(write)) => {
+                                    Some(((*read).max(0) as u64, (*write).max(0) as u64))
+                                }
+                                _ => None,
+                            },
+                        },
+                        WriteStatus::Rejected => Observed::Rejected {
+                            reason: out
+                                .write
+                                .rejection_reason
+                                .value()
+                                .map(|r| r.as_str().to_string()),
+                        },
+                        _ => Observed::Pending,
+                    },
+                    Err(_) => Observed::Pending,
+                }
+            }
+        };
+        tokio::spawn(poll_queued_writes(
+            queued_rx,
+            status,
+            counters,
+            env.poll_interval,
+            env.poll_concurrency,
+            env.drain_timeout,
+        ))
+    };
+
+    let sem = Arc::new(Semaphore::new(env.max_in_flight.max(1)));
+    let mut handles = Vec::with_capacity(offsets.len());
+    let mut offered = 0u64;
+    let mut dropped_client_cap = 0u64;
+    let started_at = Utc::now();
     let stage_start = Instant::now();
-    let mut handles = Vec::with_capacity(total_arrivals as usize);
 
-    let mut rng = rand::rng();
-    for i in 0..total_arrivals {
-        let target_time = stage_start + interval.mul_f64(i as f64);
-        let now = Instant::now();
-        if target_time > now {
+    for offset in offsets {
+        let target_time = stage_start + offset;
+        if target_time > Instant::now() {
             tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)).await;
         }
+        let dispatch_lag_us = Instant::now()
+            .saturating_duration_since(target_time)
+            .as_micros()
+            .min(HIST_MAX_US as u128) as u64;
+        offered += 1;
 
-        metrics.offered.fetch_add(1, Ordering::Relaxed);
-
-        let Ok(permit) = sem.clone().try_acquire_owned() else {
-            metrics.dropped_client_cap.fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
-
+        // The operation and key are drawn before the in-flight check, so a
+        // dropped arrival does not shift every later draw.
         let draw: f64 = rng.random_range(0.0..total_rate);
-        let op = if draw < read_rate {
+        let op = if draw < spec.read_rate {
             pick_read_op(&mut rng)
-        } else if draw < read_rate + sync_rate {
+        } else if draw < spec.read_rate + spec.sync_rate {
             OpKind::SyncWrite
         } else {
             OpKind::QueuedWrite
         };
-
-        let key = match op {
+        let (key, counter) = match op {
             OpKind::ReadPoint | OpKind::ReadHop1 => {
-                keys.person_keys[rng.random_range(0..keys.person_keys.len())].clone()
+                let pool = &env.keys.person_keys;
+                (pool[rng.random_range(0..pool.len())].clone(), None)
             }
             OpKind::ReadHub => {
-                let pool = if !keys.hot_tag_keys.is_empty() {
-                    &keys.hot_tag_keys
+                let pool = if env.keys.hot_tag_keys.is_empty() {
+                    &env.keys.tag_keys
                 } else {
-                    &keys.tag_keys
+                    &env.keys.hot_tag_keys
                 };
-                pool[rng.random_range(0..pool.len())].clone()
+                (pool[rng.random_range(0..pool.len())].clone(), None)
             }
             OpKind::SyncWrite | OpKind::QueuedWrite => {
-                counter_keys[rng.random_range(0..counter_keys.len())].clone()
+                let index = rng.random_range(0..counter_keys.len());
+                (counter_keys[index].clone(), Some(index))
             }
         };
 
-        let c = client.clone();
-        let org = org_id.to_string();
-        let gid = keys.graph_id.clone();
-        let m = metrics.clone();
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            dropped_client_cap += 1;
+            continue;
+        };
+        let plan = OpPlan {
+            op,
+            key,
+            counter,
+            dispatch_lag_us,
+        };
+        let client = env.client.clone();
+        let org = env.org_id.to_string();
+        let gid = graph_id.to_string();
+        let records = record_tx.clone();
+        let queued = queued_tx.clone();
+        let write_retries = env.write_retries;
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            execute_one_op(c, org, gid, op, key, m).await;
+            execute_one_op(client, org, gid, plan, write_retries, records, queued).await;
         }));
     }
+    drop(record_tx);
+    drop(queued_tx);
 
     for h in handles {
         let _ = h.await;
     }
+    // Every sender is gone now: the aggregator finishes, and the poller turns
+    // to whatever queued writes are still uncommitted.
+    let elapsed_seconds = stage_start.elapsed().as_secs_f64();
+    let agg = aggregator.await.context("stage aggregator failed")?;
+    let queued = poller.await.context("queued write poller failed")?;
 
-    let elapsed_secs = stage_start.elapsed().as_secs_f64().max(0.001);
-    let offered = metrics.offered.load(Ordering::Relaxed);
-    let dropped_client_cap = metrics.dropped_client_cap.load(Ordering::Relaxed);
-    let completed_ok = metrics.completed_ok.load(Ordering::Relaxed);
-    let errors_total = metrics.errors_total.load(Ordering::Relaxed);
-    let read_units_total = metrics.read_units_total.load(Ordering::Relaxed);
-    let sync_acked = metrics.sync_acked.load(Ordering::Relaxed);
-    let queued_accepted = metrics.queued_accepted.load(Ordering::Relaxed);
-
-    let (
-        client_latency_ms,
-        read_latency_ms,
-        sync_write_latency_ms,
-        queued_accept_latency_ms,
-        server_open_ms,
-        server_exec_ms,
-        error_counts,
-        queued_writes,
-        max_gen,
-    ) = {
-        let guard = metrics.inner.lock().await;
-        (
-            summarize_histogram(&guard.all_us),
-            summarize_histogram(&guard.read_us),
-            summarize_histogram(&guard.sync_us),
-            summarize_histogram(&guard.queued_accept_us),
-            summarize_histogram(&guard.server_open_us),
-            summarize_histogram(&guard.server_exec_us),
-            guard.error_counts.clone(),
-            guard.queued_writes.clone(),
-            guard.max_generation,
-        )
-    };
-
-    let write_audit = if has_writes {
+    let write_audit = if has_writes && !spec.warmup {
+        let sync_acked: u64 = agg.sync_acked.iter().sum();
+        let queued_accepted: u64 = agg.queued_accepted.iter().sum();
+        let queued_succeeded: u64 = queued.succeeded.iter().sum();
+        let queued_still_pending: u64 = queued.still_pending.iter().sum();
+        let write_outcome_unknown: u64 = agg.unknown.iter().sum();
         eprintln!(
-            "  Stage {}: auditing {} sync + {} queued writes...",
-            stage_index + 1,
-            sync_acked,
-            queued_accepted
+            "  {label}: auditing {sync_acked} sync + {queued_accepted} queued writes on {counters} counters..."
         );
-        let (q_ok, q_rej, q_pend, drain_secs, q_lag, q_max_gen) = drain_queued_writes(
-            audit_client,
-            org_id,
-            &keys.graph_id,
-            &queued_writes,
-            drain_timeout_seconds,
+        let min_generation = agg.max_generation.max(queued.max_generation);
+        let observed = read_counters(
+            env.audit_client,
+            env.org_id,
+            graph_id,
+            &counter_keys,
+            min_generation,
         )
         .await?;
-        let min_gen = max_gen.max(q_max_gen);
-        let expected = sync_acked + q_ok;
-        let observed =
-            read_counter_sum(audit_client, org_id, &keys.graph_id, &counter_keys, min_gen).await?;
-        let queued_commit_tps = if q_ok > 0 && (stage_seconds as f64 + drain_secs) > 0.0 {
-            Some(q_ok as f64 / (stage_seconds as f64 + drain_secs))
-        } else {
-            None
-        };
+        let unknown: Vec<u64> = agg
+            .unknown
+            .iter()
+            .zip(&queued.still_pending)
+            .map(|(failed, pending)| failed + pending)
+            .collect();
+        let audit = audit_counters(
+            &counter_keys,
+            &agg.sync_acked,
+            &queued.succeeded,
+            &unknown,
+            &observed,
+        );
+        let window = spec.seconds as f64 + queued.drain_seconds;
         Some(WriteAudit {
-            counters_seeded: counter_keys.len(),
+            counters_seeded: counters,
             sync_acked,
             queued_accepted,
-            queued_succeeded: q_ok,
-            queued_rejected: q_rej,
-            queued_still_pending: q_pend,
-            drain_seconds: drain_secs,
-            queued_commit_tps,
-            queued_lag_ms: q_lag,
-            expected_counter_sum: expected,
-            observed_counter_sum: observed,
-            exact_match: expected == observed && q_pend == 0,
+            queued_succeeded,
+            queued_rejected: queued.rejected,
+            queued_rejection_reasons: queued.rejection_reasons.clone(),
+            queued_still_pending,
+            write_outcome_unknown,
+            backlog_at_stage_end: queued.backlog_at_stage_end,
+            drain_seconds: queued.drain_seconds,
+            queued_commit_tps: (queued_succeeded > 0).then(|| queued_succeeded as f64 / window),
+            queued_commit_lag_ms: None,
+            queued_commit_lag_note: format!(
+                "not available: GetWrite returns no accept or commit timestamp in API {}",
+                crate::meta::api_version()
+            ),
+            queued_visibility_lag_ms: summarize_histogram(&queued.visibility_lag_us),
+            poll_gap_ms: summarize_histogram(&queued.poll_gap_us),
+            poll_interval_ms: env.poll_interval.as_millis() as u64,
+            retries: agg.retries.clone(),
+            expected_counter_sum: audit.iter().map(|c| c.expected).sum(),
+            observed_counter_sum: audit.iter().map(|c| c.observed).sum(),
+            exact_match: audit
+                .iter()
+                .all(|c| c.delta == 0 && c.unknown_outcomes == 0),
+            within_unknown_bounds: audit.iter().all(|c| c.within_bounds),
+            counters: audit,
         })
     } else {
         None
     };
 
-    let achieved_ok_rps = completed_ok as f64 / elapsed_secs;
+    // A synchronous response and a queued write whose usage `GetWrite` did not
+    // report carry no write units: each committed increment counts as one.
+    let committed_without_usage = agg.sync_acked.iter().sum::<u64>()
+        + queued.succeeded.iter().sum::<u64>()
+        - queued.usage_reported;
+    let cost = StageCost::from_counts(
+        agg.read_requests_ok,
+        agg.read_units_from_reads,
+        agg.write_requests_ok,
+        agg.read_units_from_writes + queued.read_units,
+        queued.write_units + committed_without_usage * WRITE_UNITS_PER_INCREMENT,
+    );
+
+    let ok_latency_ms = summarize_histogram(&agg.ok_us);
+    let achieved = achieved_ok_rps(agg.completed_ok, spec.seconds);
+    let pct = |h: &Option<HistogramSummary>, f: fn(&HistogramSummary) -> Option<f64>| {
+        h.as_ref()
+            .and_then(f)
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
     eprintln!(
-        "  Stage {} ({:.0} req/s offered): ok={} ({:.1} req/s) err={} dropped={} p50={:.1}ms p95={:.1}ms p99={:.1}ms",
-        stage_index + 1,
-        total_rate,
-        completed_ok,
-        achieved_ok_rps,
-        errors_total,
+        "  {label} ({total_rate:.0} req/s offered, {:?}): ok={} ({achieved:.1} req/s) err={} dropped={} p50={} p95={} p99={}",
+        env.arrival,
+        agg.completed_ok,
+        agg.errors_total,
         dropped_client_cap,
-        client_latency_ms.as_ref().map(|h| h.p50_ms).unwrap_or(-1.0),
-        client_latency_ms.as_ref().map(|h| h.p95_ms).unwrap_or(-1.0),
-        client_latency_ms.as_ref().map(|h| h.p99_ms).unwrap_or(-1.0),
+        pct(&ok_latency_ms, |h| Some(h.p50_ms)),
+        pct(&ok_latency_ms, |h| h.p95_ms),
+        pct(&ok_latency_ms, |h| h.p99_ms),
     );
     if let Some(audit) = &write_audit {
         eprintln!(
-            "    audit: expected={} observed={} exact_match={} queued_ok={} queued_pending={} drain={:.1}s",
+            "    audit: expected={} observed={} exact_match={} within_bounds={} queued_ok={} pending={} unknown={} retries={} visibility_lag_p50={} drain={:.1}s",
             audit.expected_counter_sum,
             audit.observed_counter_sum,
             audit.exact_match,
+            audit.within_unknown_bounds,
             audit.queued_succeeded,
             audit.queued_still_pending,
+            audit.write_outcome_unknown,
+            audit.retries.retry_attempts,
+            pct(&audit.queued_visibility_lag_ms, |h| Some(h.p50_ms)),
             audit.drain_seconds
         );
     }
 
     Ok(StageReport {
-        stage_index,
+        stage_index: spec.index,
+        started_at_utc: utc(started_at),
+        ended_at_utc: utc(started_at + chrono::Duration::seconds(spec.seconds as i64)),
         offered_rate: total_rate,
-        read_rate,
-        sync_rate,
-        queued_rate,
-        stage_seconds,
+        read_rate: spec.read_rate,
+        sync_rate: spec.sync_rate,
+        queued_rate: spec.queued_rate,
+        stage_seconds: spec.seconds,
+        elapsed_seconds,
         offered,
         dropped_client_cap,
-        completed_ok,
-        errors_total,
-        achieved_ok_rps,
-        error_counts,
-        read_units_total,
-        client_latency_ms,
-        read_latency_ms,
-        sync_write_latency_ms,
-        queued_accept_latency_ms,
-        server_open_ms,
-        server_exec_ms,
+        completed_ok: agg.completed_ok,
+        errors_total: agg.errors_total,
+        achieved_ok_rps: achieved,
+        error_counts: agg.error_counts.clone(),
+        read_units_total: cost.read_units_from_reads + cost.read_units_from_writes,
+        estimated_query_cost_per_million_usd: cost.estimated_query_cost_per_million_usd,
+        cost,
+        ok_latency_ms,
+        error_latency_ms: summarize_histogram(&agg.error_us),
+        all_attempts_latency_ms: summarize_histogram(&agg.all_us),
+        read_latency_ms: summarize_histogram(&agg.read_us),
+        sync_write_latency_ms: summarize_histogram(&agg.sync_us),
+        queued_accept_latency_ms: summarize_histogram(&agg.queued_accept_us),
+        server_open_ms: summarize_histogram(&agg.server_open_us),
+        server_exec_ms: summarize_histogram(&agg.server_exec_us),
+        dispatch_lag_ms: summarize_histogram(&agg.dispatch_lag_us),
         write_audit,
     })
 }
@@ -734,6 +1446,12 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
     let raw = std::fs::read_to_string(&args.keys)
         .with_context(|| format!("failed to read {}", args.keys.display()))?;
     let keys: SampledKeys = serde_json::from_str(&raw)?;
+    if keys.person_keys.is_empty() || (keys.hot_tag_keys.is_empty() && keys.tag_keys.is_empty()) {
+        bail!(
+            "{} holds no Person or Tag keys; run `sample` first",
+            args.keys.display()
+        );
+    }
 
     let stage_specs: Vec<(f64, f64, f64)> = match args.mode {
         WorkloadKind::Read => args.rates.iter().map(|r| (*r, 0.0, 0.0)).collect(),
@@ -752,6 +1470,9 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
             args.max_requests
         );
     }
+    if (args.mode != WorkloadKind::Read) && args.write_counters == 0 {
+        bail!("--write-counters must be at least 1 for a write workload");
+    }
 
     // Raw load client disables SDK auto-retries so 429s/409s/5xx are accurately counted.
     let load_client = conn.build_client(
@@ -761,6 +1482,22 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
     )?;
     // Audit/setup client keeps standard retries enabled.
     let audit_client = conn.build_client(true, 64, 60)?;
+    let http_protocol = conn.probe_http_protocol().await;
+
+    let env = StageEnv {
+        client: &load_client,
+        audit_client: &audit_client,
+        org_id: &conn.organization_id,
+        keys: &keys,
+        arrival: args.arrival,
+        seed: effective_seed(args.seed, args.worker_id.as_deref()),
+        max_in_flight: args.max_in_flight,
+        write_counters: args.write_counters,
+        write_retries: args.write_retries,
+        poll_interval: Duration::from_millis(args.poll_interval_ms.max(10)),
+        poll_concurrency: args.poll_concurrency,
+        drain_timeout: Duration::from_secs(args.drain_timeout_seconds),
+    };
 
     if args.warmup_seconds > 0 {
         let warmup_rate = stage_specs
@@ -768,58 +1505,66 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
             .map(|(r, s, q)| (r + s + q).min(50.0))
             .unwrap_or(10.0);
         eprintln!(
-            "Warmup: {:.0} read req/s for {}s...",
+            "Warmup: {:.0} read req/s for {}s over {http_protocol}...",
             warmup_rate, args.warmup_seconds
         );
         let _ = run_stage(
-            &load_client,
-            &audit_client,
-            &conn.organization_id,
-            &keys,
-            0,
-            warmup_rate,
-            0.0,
-            0.0,
-            args.warmup_seconds,
-            args.max_in_flight,
-            0,
-            10,
+            &env,
+            &StageSpec {
+                index: 0,
+                read_rate: warmup_rate,
+                sync_rate: 0.0,
+                queued_rate: 0.0,
+                seconds: args.warmup_seconds,
+                warmup: true,
+            },
         )
         .await?;
     }
 
     let mut stages = Vec::with_capacity(stage_specs.len());
-    for (idx, (r, s, q)) in stage_specs.into_iter().enumerate() {
+    for (index, (read_rate, sync_rate, queued_rate)) in stage_specs.into_iter().enumerate() {
         let report = run_stage(
-            &load_client,
-            &audit_client,
-            &conn.organization_id,
-            &keys,
-            idx,
-            r,
-            s,
-            q,
-            args.stage_seconds,
-            args.max_in_flight,
-            args.write_counters,
-            args.drain_timeout_seconds,
+            &env,
+            &StageSpec {
+                index,
+                read_rate,
+                sync_rate,
+                queued_rate,
+                seconds: args.stage_seconds,
+                warmup: false,
+            },
         )
         .await?;
         stages.push(report);
     }
 
-    let any_audit_failed = stages
+    let audit_out_of_bounds = stages
+        .iter()
+        .filter_map(|s| s.write_audit.as_ref())
+        .any(|a| !a.within_unknown_bounds);
+    let audit_inexact = stages
         .iter()
         .filter_map(|s| s.write_audit.as_ref())
         .any(|a| !a.exact_match);
 
+    let run = RunMetadata::new(http_protocol);
     let report = LadderReport {
-        recorded_at_utc: Utc::now().to_rfc3339(),
+        recorded_at_utc: run.recorded_at_utc.clone(),
+        run,
         endpoint: conn.endpoint.clone(),
-        graph_id: keys.graph_id,
-        scale: keys.scale,
+        graph_id: keys.graph_id.clone(),
+        scale: keys.scale.clone(),
         mode: args.mode,
+        arrival: args.arrival,
+        seed: args.seed,
+        effective_seed: effective_seed(args.seed, args.worker_id.as_deref()),
+        worker_ids: vec![
+            args.worker_id
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
+        ],
         max_in_flight: args.max_in_flight,
+        rate_card: RateCard::published(),
         stages,
     };
 
@@ -830,8 +1575,656 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
     }
     println!("{json}");
 
-    if any_audit_failed {
-        bail!("write durability audit failed on one or more stages");
+    if audit_out_of_bounds {
+        bail!(
+            "write durability audit failed: a counter is outside the range its acknowledged writes allow"
+        );
+    }
+    if audit_inexact {
+        eprintln!(
+            "warning: the audit is within bounds but not exact: some writes ended with an unknown outcome"
+        );
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::client::service_error_detail;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn conflict(reason: &str) -> ErrorDetail {
+        service_error_detail(
+            409,
+            "ConflictException: try again",
+            Some(reason.to_string()),
+            None,
+            None,
+        )
+    }
+
+    fn ok_record(op: OpKind, counter: Option<usize>, client_us: u64) -> OpRecord {
+        OpRecord {
+            op,
+            counter,
+            client_us,
+            dispatch_lag_us: 10,
+            retries: 0,
+            outcome: OpOutcome::Ok {
+                read_units: 2,
+                server_exec_us: Some(500),
+                server_open_us: None,
+                generation: Some(7),
+                replayed: false,
+                write: op.is_write().then_some(if op == OpKind::QueuedWrite {
+                    WriteAck::Queued
+                } else {
+                    WriteAck::Committed
+                }),
+            },
+        }
+    }
+
+    fn err_record(
+        op: OpKind,
+        counter: Option<usize>,
+        client_us: u64,
+        detail: ErrorDetail,
+    ) -> OpRecord {
+        OpRecord {
+            op,
+            counter,
+            client_us,
+            dispatch_lag_us: 10,
+            retries: 0,
+            outcome: OpOutcome::Err(detail),
+        }
+    }
+
+    // --- throughput ---
+
+    #[test]
+    fn achieved_rate_never_exceeds_the_offered_rate() {
+        for (rate, seconds) in [(25.0, 30u64), (100.0, 30), (7.5, 60), (1000.0, 10)] {
+            let offered = arrival_offsets(rate, seconds, ArrivalProcess::Fixed, 1).len() as u64;
+            assert_eq!(offered, (rate * seconds as f64).round() as u64);
+            // Every offered request succeeded.
+            let achieved = achieved_ok_rps(offered, seconds);
+            assert!(achieved <= rate + 1e-9, "{achieved} > {rate}");
+            assert!((achieved - rate).abs() < 1e-9);
+        }
+        // The old divisor was the span of send times, (N - 1) / rate, which
+        // reported 3000 requests in 30 s as more than 100 req/s.
+        assert_eq!(achieved_ok_rps(3000, 30), 100.0);
+        assert_eq!(achieved_ok_rps(1500, 30), 50.0);
+        assert_eq!(achieved_ok_rps(0, 30), 0.0);
+    }
+
+    // --- query cost ---
+
+    #[test]
+    fn read_stage_cost_is_the_request_charge_plus_its_read_units() {
+        let mut agg = StageAggregate::new(0);
+        // 600 point lookups at 2 read units, 400 hub counts at 52.
+        for _ in 0..600 {
+            agg.record(ok_record(OpKind::ReadPoint, None, 1_000));
+        }
+        for _ in 0..400 {
+            let mut hub = ok_record(OpKind::ReadHub, None, 9_000);
+            if let OpOutcome::Ok { read_units, .. } = &mut hub.outcome {
+                *read_units = 52;
+            }
+            agg.record(hub);
+        }
+        let cost = StageCost::from_counts(
+            agg.read_requests_ok,
+            agg.read_units_from_reads,
+            agg.write_requests_ok,
+            agg.read_units_from_writes,
+            0,
+        );
+        assert_eq!((cost.read_requests_ok, cost.write_requests_ok), (1000, 0));
+        assert_eq!(cost.read_units_from_reads, 600 * 2 + 400 * 52);
+        assert_eq!(cost.avg_read_units_per_read, Some(22.0));
+        // $3.00 a million requests plus 22 read units each at $0.04 a million.
+        let per_million = cost.estimated_query_cost_per_million_usd.unwrap();
+        assert!((per_million - 3.88).abs() < 1e-9, "{per_million}");
+        assert_eq!(cost.estimated_read_cost_per_million_usd, Some(per_million));
+        assert_eq!(cost.estimated_write_cost_per_million_usd, None);
+        assert!((cost.estimated_customer_read_usd - 0.00388).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mixed_stage_cost_prices_writes_at_the_write_rate() {
+        let mut agg = StageAggregate::new(1);
+        for _ in 0..300 {
+            agg.record(ok_record(OpKind::ReadPoint, None, 1_000));
+        }
+        for _ in 0..60 {
+            agg.record(ok_record(OpKind::SyncWrite, Some(0), 5_000));
+        }
+        for _ in 0..40 {
+            agg.record(ok_record(OpKind::QueuedWrite, Some(0), 2_000));
+        }
+        // A failed request is billed nothing here and is not a request to average over.
+        agg.record(err_record(
+            OpKind::SyncWrite,
+            Some(0),
+            1_000,
+            service_error_detail(429, "x", None, None, None),
+        ));
+        assert_eq!((agg.read_requests_ok, agg.write_requests_ok), (300, 100));
+        assert_eq!(agg.read_units_from_writes, 200);
+        let cost = StageCost::from_counts(
+            agg.read_requests_ok,
+            agg.read_units_from_reads,
+            agg.write_requests_ok,
+            agg.read_units_from_writes,
+            100 * WRITE_UNITS_PER_INCREMENT,
+        );
+        // Writes: $10 a million requests, $1 a million write units, 2 read units each.
+        let write = cost.estimated_write_cost_per_million_usd.unwrap();
+        assert!((write - 11.08).abs() < 1e-9, "{write}");
+        let read = cost.estimated_read_cost_per_million_usd.unwrap();
+        assert!((read - 3.08).abs() < 1e-9, "{read}");
+        // Three reads to each write.
+        let blended = cost.estimated_query_cost_per_million_usd.unwrap();
+        assert!(
+            (blended - (3.0 * 3.08 + 11.08) / 4.0).abs() < 1e-9,
+            "{blended}"
+        );
+
+        let doubled = StageCost::merged([&cost, &cost].into_iter());
+        assert_eq!(doubled.read_requests_ok, 600);
+        assert_eq!(
+            doubled.estimated_query_cost_per_million_usd,
+            cost.estimated_query_cost_per_million_usd
+        );
+        assert!(
+            (doubled.estimated_customer_write_usd - 2.0 * cost.estimated_customer_write_usd).abs()
+                < 1e-12
+        );
+        assert_eq!(
+            StageCost::from_counts(0, 0, 0, 0, 0).estimated_query_cost_per_million_usd,
+            None
+        );
+    }
+
+    // --- arrivals ---
+
+    #[test]
+    fn fixed_arrivals_are_evenly_spaced_inside_the_window() {
+        let offsets = arrival_offsets(4.0, 2, ArrivalProcess::Fixed, 9);
+        let secs: Vec<f64> = offsets.iter().map(Duration::as_secs_f64).collect();
+        assert_eq!(secs, vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75]);
+    }
+
+    #[test]
+    fn poisson_arrivals_are_seeded_exponential_gaps() {
+        let rate = 200.0;
+        let seconds = 60;
+        let offsets = arrival_offsets(rate, seconds, ArrivalProcess::Poisson, 42);
+        assert_eq!(
+            offsets,
+            arrival_offsets(rate, seconds, ArrivalProcess::Poisson, 42)
+        );
+        assert_ne!(
+            offsets,
+            arrival_offsets(rate, seconds, ArrivalProcess::Poisson, 43)
+        );
+
+        // Count is Poisson(12000): within a few standard deviations (110) of the mean.
+        let n = offsets.len() as f64;
+        assert!((n - 12_000.0).abs() < 550.0, "{n} arrivals");
+        assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
+        assert!(offsets.last().unwrap().as_secs_f64() < seconds as f64);
+
+        // Gaps: mean 1/rate, and for an exponential the standard deviation equals the mean.
+        let gaps: Vec<f64> = offsets
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64())
+            .collect();
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        let var = gaps.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gaps.len() as f64;
+        assert!((mean - 1.0 / rate).abs() < 0.0003, "mean gap {mean}");
+        let cv = var.sqrt() / mean;
+        assert!((cv - 1.0).abs() < 0.05, "coefficient of variation {cv}");
+        // Fixed pacing has no gap shorter than 1/rate; a Poisson stream has many (1 - 1/e).
+        let short = gaps.iter().filter(|g| **g < 1.0 / rate).count() as f64 / gaps.len() as f64;
+        assert!(
+            (short - 0.632).abs() < 0.03,
+            "{short} of gaps below the mean"
+        );
+    }
+
+    #[test]
+    fn workers_sharing_a_seed_do_not_share_arrival_times() {
+        assert_eq!(effective_seed(42, None), 42);
+        let a = effective_seed(42, Some("worker-a"));
+        let b = effective_seed(42, Some("worker-b"));
+        assert_ne!(a, b);
+        assert_eq!(a, effective_seed(42, Some("worker-a")), "repeatable");
+        assert_ne!(
+            arrival_offsets(50.0, 10, ArrivalProcess::Poisson, a),
+            arrival_offsets(50.0, 10, ArrivalProcess::Poisson, b)
+        );
+    }
+
+    #[test]
+    fn degenerate_rates_offer_nothing() {
+        assert!(arrival_offsets(0.0, 30, ArrivalProcess::Poisson, 1).is_empty());
+        assert!(arrival_offsets(10.0, 0, ArrivalProcess::Fixed, 1).is_empty());
+    }
+
+    // --- survivorship ---
+
+    #[test]
+    fn failed_requests_keep_their_latency() {
+        let mut agg = StageAggregate::new(0);
+        for _ in 0..90 {
+            agg.record(ok_record(OpKind::ReadPoint, None, 20_000));
+        }
+        let timeout = ErrorDetail {
+            label: "transport_timeout".to_string(),
+            ..ErrorDetail::default()
+        };
+        for _ in 0..10 {
+            agg.record(err_record(
+                OpKind::ReadHop1,
+                None,
+                30_000_000,
+                timeout.clone(),
+            ));
+        }
+        assert_eq!((agg.completed_ok, agg.errors_total), (90, 10));
+
+        let ok = summarize_histogram(&agg.ok_us).unwrap();
+        let failed = summarize_histogram(&agg.error_us).unwrap();
+        let all = summarize_histogram(&agg.all_us).unwrap();
+        assert_eq!((ok.count, failed.count, all.count), (90, 10, 100));
+        // Looking at successes alone, the stage looks fast.
+        assert!(ok.max_ms < 25.0);
+        // The failures took 30 s each, and the all-request view shows it.
+        assert!(failed.min_ms > 29_000.0);
+        assert!(all.p99_ms.unwrap() > 29_000.0);
+        assert!(all.p50_ms < 25.0);
+        assert_eq!(agg.error_counts["transport_timeout"], 10);
+        assert_eq!(agg.read_requests_ok, 90);
+        assert_eq!(agg.read_units_from_reads, 180);
+    }
+
+    #[test]
+    fn small_histograms_report_no_tail_percentiles() {
+        let mut h = new_histogram();
+        for v in 1..=19u64 {
+            h.record(v * 1000).unwrap();
+        }
+        let s = summarize_histogram(&h).unwrap();
+        assert!(s.p90_ms.is_some());
+        assert_eq!(s.p95_ms, None);
+        assert_eq!(s.p99_ms, None);
+        h.record(20_000).unwrap();
+        let s = summarize_histogram(&h).unwrap();
+        assert!(s.p95_ms.unwrap() < s.max_ms);
+        assert_eq!(s.p99_ms, None);
+        assert!(summarize_histogram(&new_histogram()).is_none());
+    }
+
+    // --- queued write lag ---
+
+    /// When each fake write was accepted, by write id.
+    type AcceptTimes = Arc<Mutex<BTreeMap<String, Instant>>>;
+
+    /// A fake writer: every queued write commits `commit_after` after it was accepted.
+    fn committing_after(
+        commit_after: Duration,
+    ) -> (
+        AcceptTimes,
+        impl Fn(String) -> std::future::Ready<Observed> + Clone + Send + Sync + 'static,
+    ) {
+        let accepted: AcceptTimes = Arc::default();
+        let seen = accepted.clone();
+        let status = move |write_id: String| {
+            let at = seen.lock().unwrap().get(&write_id).copied();
+            std::future::ready(match at {
+                Some(at) if at.elapsed() >= commit_after => Observed::Succeeded {
+                    generation: Some(5),
+                    usage: Some((2, 1)),
+                },
+                _ => Observed::Pending,
+            })
+        };
+        (accepted, status)
+    }
+
+    #[tokio::test]
+    async fn visibility_lag_is_the_commit_delay_not_the_rest_of_the_stage() {
+        // A stage of 1.2 s; every write commits 60 ms after acceptance.
+        let (accepted, status) = committing_after(Duration::from_millis(60));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let poller = tokio::spawn(poll_queued_writes(
+            rx,
+            status,
+            2,
+            Duration::from_millis(20),
+            8,
+            Duration::from_secs(5),
+        ));
+
+        let stage = Instant::now();
+        for i in 0..20 {
+            let write_id = format!("w{i}");
+            let now = Instant::now();
+            accepted.lock().unwrap().insert(write_id.clone(), now);
+            tx.send(QueuedAccept {
+                write_id,
+                accepted_at: now,
+                counter: i % 2,
+            })
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The stage keeps running long after the last write committed.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let stage_len = stage.elapsed();
+        drop(tx);
+        let out = poller.await.unwrap();
+
+        assert_eq!(out.succeeded, vec![10, 10]);
+        assert_eq!(out.still_pending, vec![0, 0]);
+        assert_eq!(out.max_generation, 5);
+        // GetWrite reported two read units and one write unit a write.
+        assert_eq!(
+            (out.read_units, out.write_units, out.usage_reported),
+            (40, 20, 20)
+        );
+        let lag = summarize_histogram(&out.visibility_lag_us).unwrap();
+        assert_eq!(lag.count, 20);
+        // Each lag is the 60 ms commit delay plus at most a poll gap or two.
+        assert!(lag.min_ms >= 59.0, "min lag {} ms", lag.min_ms);
+        assert!(lag.max_ms < 400.0, "max lag {} ms", lag.max_ms);
+        // Awaiting the whole stage first would have recorded most of its length.
+        assert!(lag.max_ms < stage_len.as_secs_f64() * 1000.0 / 2.0);
+        // Nothing was left to drain.
+        assert_eq!(out.backlog_at_stage_end, 0);
+        assert_eq!(out.drain_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn drain_seconds_times_only_the_backlog_after_the_stage() {
+        let (accepted, status) = committing_after(Duration::from_millis(300));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        for i in 0..4 {
+            let write_id = format!("w{i}");
+            accepted.lock().unwrap().insert(write_id.clone(), now);
+            tx.send(QueuedAccept {
+                write_id,
+                accepted_at: now,
+                counter: 0,
+            })
+            .unwrap();
+        }
+        // The stage ends at once, with all four writes still uncommitted.
+        drop(tx);
+        let out = poll_queued_writes(
+            rx,
+            status,
+            1,
+            Duration::from_millis(20),
+            4,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(out.backlog_at_stage_end, 4);
+        assert_eq!(out.succeeded, vec![4]);
+        assert!(
+            out.drain_seconds >= 0.25 && out.drain_seconds < 2.0,
+            "{}",
+            out.drain_seconds
+        );
+        let gaps = summarize_histogram(&out.poll_gap_us).unwrap();
+        assert!(gaps.min_ms >= 15.0, "polls are paced: {} ms", gaps.min_ms);
+    }
+
+    #[tokio::test]
+    async fn pending_and_rejected_writes_are_counted_per_counter() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for (i, write_id) in ["stuck", "rejected", "stuck2"].into_iter().enumerate() {
+            tx.send(QueuedAccept {
+                write_id: write_id.to_string(),
+                accepted_at: Instant::now(),
+                counter: i,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let status = |write_id: String| {
+            std::future::ready(if write_id == "rejected" {
+                Observed::Rejected {
+                    reason: Some("statementRefused".to_string()),
+                }
+            } else {
+                Observed::Pending
+            })
+        };
+        let out = poll_queued_writes(
+            rx,
+            status,
+            3,
+            Duration::from_millis(10),
+            2,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(out.still_pending, vec![1, 0, 1]);
+        assert_eq!(out.rejected, 1);
+        assert_eq!(out.rejection_reasons["statementRefused"], 1);
+        assert_eq!(out.succeeded, vec![0, 0, 0]);
+        assert!(out.drain_seconds >= 0.08);
+    }
+
+    // --- per-counter audit ---
+
+    #[test]
+    fn audit_catches_errors_that_cancel_in_the_sum() {
+        let keys: Vec<String> = (0..3).map(|i| format!("c{i}")).collect();
+        // Counter 0 lost an increment; counter 1 applied one twice.
+        let audit = audit_counters(&keys, &[10, 10, 10], &[5, 5, 5], &[0, 0, 0], &[14, 16, 15]);
+        let expected: u64 = audit.iter().map(|c| c.expected).sum();
+        let observed: u64 = audit.iter().map(|c| c.observed).sum();
+        assert_eq!(expected, observed, "one aggregate sum sees nothing wrong");
+        assert_eq!(
+            audit.iter().map(|c| c.delta).collect::<Vec<_>>(),
+            vec![-1, 1, 0]
+        );
+        assert_eq!(
+            audit.iter().map(|c| c.within_bounds).collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+        assert!(!audit.iter().all(|c| c.delta == 0));
+    }
+
+    #[test]
+    fn audit_bounds_follow_unknown_outcomes() {
+        let keys = vec!["c0".to_string(), "c1".to_string()];
+        // Counter 0 had two requests time out; one of them had committed.
+        let audit = audit_counters(&keys, &[10, 4], &[0, 0], &[2, 0], &[11, 4]);
+        assert!(audit[0].within_bounds);
+        assert_eq!(audit[0].delta, 1);
+        assert_eq!(audit[0].unknown_outcomes, 2);
+        assert!(audit[1].within_bounds && audit[1].delta == 0);
+        // More than the unknown outcomes allow is a duplicate; less than acknowledged is a loss.
+        assert!(!audit_counters(&keys, &[10, 4], &[0, 0], &[2, 0], &[13, 4])[0].within_bounds);
+        assert!(!audit_counters(&keys, &[10, 4], &[0, 0], &[2, 0], &[9, 4])[0].within_bounds);
+    }
+
+    #[test]
+    fn aggregate_tracks_writes_per_counter() {
+        let mut agg = StageAggregate::new(2);
+        agg.record(ok_record(OpKind::SyncWrite, Some(0), 1000));
+        agg.record(ok_record(OpKind::SyncWrite, Some(1), 1000));
+        agg.record(ok_record(OpKind::SyncWrite, Some(1), 1000));
+        agg.record(ok_record(OpKind::QueuedWrite, Some(0), 1000));
+        // A 400 was not applied; a 503 and a timeout might have been.
+        let refused = service_error_detail(400, "ValidationException: no", None, None, None);
+        let unavailable = service_error_detail(503, "unavailable", None, None, None);
+        agg.record(err_record(OpKind::SyncWrite, Some(0), 1000, refused));
+        agg.record(err_record(OpKind::SyncWrite, Some(1), 1000, unavailable));
+        agg.record(err_record(
+            OpKind::QueuedWrite,
+            Some(0),
+            1000,
+            ErrorDetail {
+                label: "transport_timeout".to_string(),
+                ..ErrorDetail::default()
+            },
+        ));
+        assert_eq!(agg.sync_acked, vec![1, 2]);
+        assert_eq!(agg.queued_accepted, vec![1, 0]);
+        assert_eq!(agg.unknown, vec![1, 1]);
+        assert_eq!(agg.max_generation, 7);
+        assert_eq!(agg.read_requests_ok, 0);
+    }
+
+    // --- idempotent retry ---
+
+    #[test]
+    fn only_temporary_conflicts_are_retried_under_the_same_token() {
+        assert!(retry_same_token(&conflict("materializationPending")));
+        assert!(retry_same_token(&conflict("concurrentModification")));
+        assert!(retry_same_token(&conflict("writeOutcomeUnknown")));
+        // A final refusal spends the token: retrying it cannot succeed.
+        assert!(!retry_same_token(&conflict("writeConflict")));
+        assert!(!retry_same_token(&conflict("processingExhausted")));
+        assert!(!retry_same_token(&service_error_detail(
+            429, "x", None, None, None
+        )));
+        assert!(!retry_same_token(&service_error_detail(
+            400,
+            "x",
+            Some("materializationPending".to_string()),
+            None,
+            None
+        )));
+
+        assert!(!write_outcome_unknown(&conflict("materializationPending")));
+        assert!(write_outcome_unknown(&conflict("writeOutcomeUnknown")));
+        assert!(!write_outcome_unknown(&service_error_detail(
+            429, "x", None, None, None
+        )));
+        assert!(write_outcome_unknown(&service_error_detail(
+            500, "x", None, None, None
+        )));
+    }
+
+    #[tokio::test]
+    async fn materialization_pending_is_retried_with_the_same_client_token() {
+        let tokens: Arc<Mutex<Vec<String>>> = Arc::default();
+        let calls = Arc::new(AtomicU32::new(0));
+        let send = {
+            let tokens = tokens.clone();
+            let calls = calls.clone();
+            move |token: String| {
+                tokens.lock().unwrap().push(token);
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt < 2 {
+                        Err(conflict("materializationPending"))
+                    } else {
+                        Ok("committed")
+                    }
+                }
+            }
+        };
+        let (result, retries) = send_with_idempotent_retry("token-1", 3, send).await;
+        assert_eq!(result.unwrap(), "committed");
+        assert_eq!(retries, 2);
+        assert_eq!(*tokens.lock().unwrap(), vec!["token-1"; 3]);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_at_the_limit_and_final_refusals_are_not_retried() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let always_pending = {
+            let calls = calls.clone();
+            move |_token: String| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(conflict("materializationPending")) }
+            }
+        };
+        let (result, retries) = send_with_idempotent_retry("t", 1, always_pending).await;
+        assert_eq!(
+            result.unwrap_err().reason.as_deref(),
+            Some("materializationPending")
+        );
+        assert_eq!(retries, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let spent = {
+            let calls = calls.clone();
+            move |_token: String| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(conflict("writeConflict")) }
+            }
+        };
+        let (_, retries) = send_with_idempotent_retry("t", 3, spent).await;
+        assert_eq!(retries, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retry_counts_are_kept_apart_from_request_counts() {
+        let mut agg = StageAggregate::new(1);
+        let mut retried = ok_record(OpKind::SyncWrite, Some(0), 400_000);
+        retried.retries = 2;
+        if let OpOutcome::Ok { replayed, .. } = &mut retried.outcome {
+            *replayed = true;
+        }
+        agg.record(retried);
+        agg.record(ok_record(OpKind::SyncWrite, Some(0), 20_000));
+        let mut exhausted = err_record(
+            OpKind::SyncWrite,
+            Some(0),
+            900_000,
+            conflict("materializationPending"),
+        );
+        exhausted.retries = 3;
+        agg.record(exhausted);
+
+        // Three requests, one acknowledged increment each for the two that succeeded.
+        assert_eq!(agg.completed_ok, 2);
+        assert_eq!(agg.sync_acked, vec![2]);
+        assert_eq!(
+            agg.retries,
+            RetryCounts {
+                requests_retried: 2,
+                retry_attempts: 5,
+                retried_ok: 1,
+                retries_exhausted: 1,
+                replayed_responses: 1,
+            }
+        );
+        assert_eq!(
+            agg.unknown,
+            vec![0],
+            "a pending materialization applied nothing"
+        );
+        assert_eq!(agg.error_counts["http_409:materializationPending"], 1);
+    }
+
+    #[test]
+    fn retry_delay_honours_retry_after_and_backs_off() {
+        let mut detail = conflict("materializationPending");
+        assert_eq!(retry_delay(&detail, 0), Duration::from_millis(100));
+        assert_eq!(retry_delay(&detail, 2), Duration::from_millis(400));
+        assert_eq!(retry_delay(&detail, 30), Duration::from_millis(2_000));
+        detail.retry_after_seconds = Some(1);
+        assert_eq!(retry_delay(&detail, 0), Duration::from_secs(1));
+        detail.retry_after_seconds = Some(600);
+        assert_eq!(retry_delay(&detail, 0), Duration::from_secs(5));
+    }
 }

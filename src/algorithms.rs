@@ -4,11 +4,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::Args;
-use leylinedb::{CreateQueryJobInput, EstimateQueryInput, GetQueryJobInput, QueryJobStatus};
+use leylinedb::{
+    EstimateQueryInput, ExecuteQueryInput, GetGraphInput, GraphReadView, LeylineClient,
+    QueryJobResult, ResultRow, ResultValue,
+};
 use serde::Serialize;
 
-use crate::client::ConnectionConfig;
+use crate::client::{ConnectionConfig, ErrorDetail, call_failed, describe_error};
 use crate::import::write_json_file;
+use crate::jobs::{JobOutcome, cypher_float, first_job_rows, run_query_job};
+use crate::meta::RunMetadata;
+use crate::pricing::RateCard;
+use crate::queries::SampledKeys;
 
 #[derive(Args, Debug)]
 pub struct AlgorithmsArgs {
@@ -20,162 +27,593 @@ pub struct AlgorithmsArgs {
     #[arg(long)]
     pub scale: String,
 
-    /// Comma-separated list of algorithms to run: pagerank, wcc, cdlp.
-    #[arg(long, value_delimiter = ',', default_values_t = vec!["pagerank".to_string(), "wcc".to_string()])]
+    /// Comma-separated list of algorithms to run: pagerank, wcc, cdlp, bfs, lcc.
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["pagerank".to_string(), "wcc".to_string(), "cdlp".to_string(), "bfs".to_string()])]
     pub algos: Vec<String>,
+
+    /// Also run the local clustering coefficient (`lcc`), the costliest of the five.
+    #[arg(long)]
+    pub include_lcc: bool,
+
+    /// The node key BFS starts from.
+    #[arg(long)]
+    pub bfs_source: Option<String>,
+
+    /// Sampled keys JSON from `sample`: BFS starts from its first Person key.
+    /// With neither this nor --bfs-source, one Person key is read from the graph.
+    #[arg(long)]
+    pub keys: Option<PathBuf>,
+
+    /// Rounds for PageRank and CDLP.
+    #[arg(long, default_value_t = 10)]
+    pub iterations: u64,
+
+    /// PageRank damping factor.
+    #[arg(long, default_value_t = 0.85)]
+    pub damping: f64,
+
+    /// PageRank stops early once a round changes the ranks by less than this
+    /// in total. The default, 0, runs every round, so two runs do equal work.
+    #[arg(long, default_value_t = 0.0)]
+    pub tolerance: f64,
+
+    /// Run over one relationship type only (e.g. `knows`) instead of every edge.
+    #[arg(long)]
+    pub edge_type: Option<String>,
+
+    /// Follow edges in both directions (PageRank and CDLP; WCC always does).
+    #[arg(long)]
+    pub undirected: bool,
+
+    /// A WCC over every edge type should leave an LDBC SNB graph in very few
+    /// components. Above this share of components to nodes the run fails: it
+    /// means edges are missing from the import.
+    #[arg(long, default_value_t = 0.05)]
+    pub max_component_ratio: f64,
 
     /// Poll interval in seconds while waiting for each job.
     #[arg(long, default_value_t = 5)]
     pub poll_seconds: u64,
+
+    /// Seconds to wait for each job before giving up on it.
+    #[arg(long, default_value_t = 86_400)]
+    pub timeout_seconds: u64,
 
     /// Output JSON path.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
 
+/// The options every algorithm statement states explicitly.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AlgorithmOptions {
+    pub iterations: u64,
+    pub damping: f64,
+    pub tolerance: f64,
+    pub edge_type: Option<String>,
+    pub undirected: bool,
+    /// The node key BFS starts from.
+    pub bfs_source: Option<String>,
+}
+
+/// Every level BFS can assign is below this; a node it did not reach holds a larger value.
+pub const BFS_LEVEL_LIMIT: u64 = u32::MAX as u64;
+
+impl AlgorithmOptions {
+    fn validate(&self) -> Result<()> {
+        if self.iterations == 0 {
+            bail!("--iterations must be at least 1");
+        }
+        if !(0.0..1.0).contains(&self.damping) {
+            bail!("--damping must be at least 0 and below 1");
+        }
+        if !(0.0..1.0).contains(&self.tolerance) {
+            bail!("--tolerance must be at least 0 and below 1");
+        }
+        if let Some(edge_type) = &self.edge_type {
+            let mut chars = edge_type.chars();
+            let starts_well = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+            if !starts_well || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("--edge-type '{edge_type}' is not a relationship type name");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Did the job's result reach the graph, as far as a query can tell.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct WriteBackCheck {
+    pub property: String,
+    pub value_type: String,
+    /// The generation the algorithm read.
+    pub computed_from_generation: u64,
+    /// The first generation that holds the whole result.
+    pub generation: u64,
+    /// Nodes the job says it wrote a value to.
+    pub nodes_written: u64,
+    pub read_back_query: String,
+    /// `interactive`, or `query-job` when the interactive count was refused.
+    pub read_back_method: Option<String>,
+    /// Nodes on which a query finds the property, read at `generation`.
+    pub read_back_count: Option<u64>,
+    pub read_back_ms: Option<f64>,
+    pub read_back_error: Option<ErrorDetail>,
+    /// The node count the graph reports. It can trail recent writes.
+    pub graph_node_count: Option<u64>,
+    /// For BFS: the node it started from, and how many nodes it reached, the
+    /// source included. BFS writes a value to every node, so `nodes_written`
+    /// alone does not show that it travelled anywhere.
+    pub bfs_source: Option<String>,
+    pub bfs_reachable_query: Option<String>,
+    pub bfs_reachable_count: Option<u64>,
+    /// Components per node, for WCC.
+    pub component_ratio: Option<f64>,
+    /// Whether the WCC result is as connected as an SNB graph must be.
+    /// Absent when the check does not apply (not WCC, or one edge type only).
+    pub connected: Option<bool>,
+    /// True when every check that applies passed.
+    pub verified: bool,
+    pub problems: Vec<String>,
+}
+
 #[derive(Serialize)]
 pub struct AlgorithmRunReport {
     pub algorithm: String,
-    pub query: String,
-    pub job_id: String,
-    pub status: String,
-    pub failure_reason: Option<String>,
+    pub options: AlgorithmOptions,
+    pub job: JobOutcome,
     pub wall_seconds: f64,
+    /// `wall_seconds` is measured by polling: it can exceed the job's own
+    /// duration by up to this many seconds.
+    pub poll_seconds: u64,
     pub estimated_read_units: Option<u64>,
     pub actual_read_units: Option<u64>,
+    /// List price of the read units the job metered.
+    pub estimated_customer_usd: Option<f64>,
     pub completed_iterations: Option<u64>,
     pub component_count: Option<u64>,
     pub triangle_count: Option<u64>,
+    pub write_back: Option<WriteBackCheck>,
 }
 
 #[derive(Serialize)]
 pub struct AlgorithmsReport {
+    pub run: RunMetadata,
     pub recorded_at_utc: String,
     pub endpoint: String,
     pub graph_id: String,
     pub scale: String,
+    pub rate_card: RateCard,
     pub runs: Vec<AlgorithmRunReport>,
 }
 
-fn algorithm_query(name: &str, run_tag: &str) -> Result<String> {
+/// The statement for one algorithm, with every option that changes the amount
+/// of work written out instead of left to a server default.
+pub fn algorithm_query(name: &str, property: &str, opts: &AlgorithmOptions) -> Result<String> {
+    opts.validate()?;
+    let mut args = vec![format!("writeProperty: '{property}'")];
     match name {
-        "pagerank" => Ok(format!(
-            "CALL pagerank({{writeProperty: 'bench_pr_{run_tag}', iterations: 10}})"
+        "pagerank" => {
+            args.push(format!("iterations: {}", opts.iterations));
+            args.push(format!("damping: {}", cypher_float(opts.damping)));
+            args.push(format!("tolerance: {}", cypher_float(opts.tolerance)));
+        }
+        "cdlp" => args.push(format!("iterations: {}", opts.iterations)),
+        "bfs" => {
+            let source = opts
+                .bfs_source
+                .as_deref()
+                .context("bfs needs a source node key")?;
+            let literal = source.replace('\\', "\\\\").replace('\'', "\\'");
+            args.insert(0, format!("source: '{literal}'"));
+        }
+        "wcc" | "lcc" => {}
+        other => {
+            bail!("unsupported algorithm '{other}' (supported: pagerank, wcc, cdlp, bfs, lcc)")
+        }
+    }
+    if let Some(edge_type) = &opts.edge_type {
+        args.push(format!("edgeType: '{edge_type}'"));
+    }
+    if opts.undirected {
+        args.push("undirected: true".to_string());
+    }
+    Ok(format!("CALL {name}({{{}}})", args.join(", ")))
+}
+
+fn property_prefix(name: &str) -> &'static str {
+    match name {
+        "pagerank" => "bench_pr",
+        "wcc" => "bench_wcc",
+        "bfs" => "bench_bfs",
+        "lcc" => "bench_lcc",
+        _ => "bench_cdlp",
+    }
+}
+
+pub fn read_back_query(property: &str) -> String {
+    format!("MATCH (n) WHERE n.{property} IS NOT NULL RETURN count(n)")
+}
+
+/// Counts the nodes BFS gave a level to, which are the ones it reached.
+pub fn bfs_reachable_query(property: &str) -> String {
+    format!(
+        "MATCH (n) WHERE n.{property} >= 0 AND n.{property} < {BFS_LEVEL_LIMIT} RETURN count(n)"
+    )
+}
+
+/// What is wrong with a BFS result, if anything.
+pub fn bfs_problems(reachable: Option<u64>) -> Vec<String> {
+    match reachable {
+        None => vec!["the number of nodes BFS reached could not be read".to_string()],
+        Some(0) => vec!["BFS reached no node, not even its source".to_string()],
+        Some(1) => vec![
+            "BFS reached only its source: no edge leaves it in the direction searched".to_string(),
+        ],
+        Some(_) => Vec::new(),
+    }
+}
+
+/// What is wrong with a write-back, if anything. A job that reports success
+/// proves nothing about the graph: the property has to be there when read.
+pub fn write_back_problems(nodes_written: u64, read_back_count: Option<u64>) -> Vec<String> {
+    let mut problems = Vec::new();
+    if nodes_written == 0 {
+        problems.push("the job succeeded but wrote the property to no node".to_string());
+    }
+    match read_back_count {
+        None => problems.push("the property could not be read back".to_string()),
+        Some(found) if found != nodes_written => problems.push(format!(
+            "the job reports {nodes_written} nodes written, a query finds the property on {found}"
         )),
-        "wcc" => Ok(format!(
-            "CALL wcc({{writeProperty: 'bench_wcc_{run_tag}'}})"
-        )),
-        "cdlp" => Ok(format!(
-            "CALL cdlp({{writeProperty: 'bench_cdlp_{run_tag}', iterations: 10}})"
-        )),
-        other => bail!("unsupported algorithm '{other}' (supported: pagerank, wcc, cdlp)"),
+        Some(_) => {}
+    }
+    problems
+}
+
+/// Components per node, and whether that is few enough for a connected graph.
+pub fn component_check(
+    component_count: Option<u64>,
+    nodes: u64,
+    max_ratio: f64,
+) -> Option<(f64, bool)> {
+    let components = component_count?;
+    if nodes == 0 {
+        return None;
+    }
+    let ratio = components as f64 / nodes as f64;
+    Some((ratio, ratio <= max_ratio))
+}
+
+fn first_count(rows: &[ResultRow]) -> Option<u64> {
+    match rows.first()?.first()? {
+        Some(ResultValue::Integer(n)) => Some((*n).max(0) as u64),
+        _ => None,
+    }
+}
+
+struct ReadBack {
+    method: Option<String>,
+    count: Option<u64>,
+    ms: Option<f64>,
+    error: Option<ErrorDetail>,
+}
+
+/// Count the nodes that hold `property`, at the generation the job's result is complete in.
+async fn read_back(
+    client: &LeylineClient,
+    org_id: &str,
+    graph_id: &str,
+    query: &str,
+    generation: i64,
+    timeout: Duration,
+) -> ReadBack {
+    let started = Instant::now();
+    let elapsed_ms = |started: Instant| Some(started.elapsed().as_secs_f64() * 1000.0);
+    let input = ExecuteQueryInput::builder()
+        .organization_id(org_id.to_string())
+        .graph_id(graph_id.to_string())
+        .query(query.to_string())
+        .read_view(GraphReadView::AtLeastGeneration(generation))
+        .build();
+    let interactive_error = match input {
+        Ok(input) => match client.execute_query(input).await {
+            Ok(out) => {
+                return ReadBack {
+                    method: Some("interactive".to_string()),
+                    count: first_count(&out.rows),
+                    ms: elapsed_ms(started),
+                    error: None,
+                };
+            }
+            Err(err) => describe_error(&err),
+        },
+        Err(e) => ErrorDetail {
+            label: "invalid_request".to_string(),
+            message: Some(e.to_string()),
+            ..ErrorDetail::default()
+        },
+    };
+
+    // A count over every node is too much for an interactive query on a large
+    // graph. A query job submitted now reads a generation at or after the result's.
+    eprintln!(
+        "  interactive read-back was refused ({interactive_error}); counting with a query job..."
+    );
+    let started = Instant::now();
+    let (outcome, _) = run_query_job(
+        client,
+        org_id,
+        graph_id,
+        query,
+        Duration::from_secs(2),
+        timeout,
+    )
+    .await;
+    let (true, Some(job_id)) = (outcome.succeeded(), &outcome.job_id) else {
+        return ReadBack {
+            method: Some("query-job".to_string()),
+            count: None,
+            ms: elapsed_ms(started),
+            error: outcome.error.or(Some(interactive_error)),
+        };
+    };
+    match first_job_rows(client, org_id, graph_id, job_id).await {
+        Ok(rows) => ReadBack {
+            method: Some("query-job".to_string()),
+            count: first_count(&rows),
+            ms: elapsed_ms(started),
+            error: None,
+        },
+        Err(detail) => ReadBack {
+            method: Some("query-job".to_string()),
+            count: None,
+            ms: elapsed_ms(started),
+            error: Some(detail),
+        },
     }
 }
 
 pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Result<()> {
+    let mut algos = args.algos.clone();
+    if args.include_lcc && !algos.iter().any(|a| a == "lcc") {
+        algos.push("lcc".to_string());
+    }
     let client = conn.build_client(true, 8, 60)?;
-    let run_tag = Utc::now().timestamp().to_string();
-    let mut runs = Vec::with_capacity(args.algos.len());
+    let org = conn.organization_id.as_str();
+    let graph = args.graph_id.as_str();
 
-    for algo in &args.algos {
-        let query = algorithm_query(algo, &run_tag)?;
-        eprintln!("Estimating {algo}: {query}");
-        let est_ru = match client
-            .estimate_query(
-                EstimateQueryInput::builder()
-                    .organization_id(conn.organization_id.clone())
-                    .graph_id(args.graph_id.clone())
-                    .query(query.clone())
+    let bfs_source = if !algos.iter().any(|a| a == "bfs") {
+        None
+    } else if let Some(key) = &args.bfs_source {
+        Some(key.clone())
+    } else if let Some(path) = &args.keys {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let keys: SampledKeys = serde_json::from_str(&raw)?;
+        Some(
+            keys.person_keys
+                .first()
+                .cloned()
+                .with_context(|| format!("{} holds no Person key", path.display()))?,
+        )
+    } else {
+        let out = client
+            .execute_query(
+                ExecuteQueryInput::builder()
+                    .organization_id(org.to_string())
+                    .graph_id(graph.to_string())
+                    .query("MATCH (p:Person) RETURN p.key LIMIT 1".to_string())
                     .build()?,
             )
             .await
-        {
+            .map_err(|err| call_failed("reading a Person key for the BFS source", &err))?;
+        match out.rows.first().and_then(|row| row.first()) {
+            Some(Some(ResultValue::String(key))) => Some(key.clone()),
+            _ => bail!("the graph holds no Person node to start BFS from; pass --bfs-source"),
+        }
+    };
+
+    let opts = AlgorithmOptions {
+        iterations: args.iterations,
+        damping: args.damping,
+        tolerance: args.tolerance,
+        edge_type: args.edge_type.clone(),
+        undirected: args.undirected,
+        bfs_source,
+    };
+    let run_tag = Utc::now().timestamp().to_string();
+    // Refuse a bad algorithm name or option before any job is paid for.
+    let mut statements = Vec::with_capacity(algos.len());
+    for algo in &algos {
+        let property = format!("{}_{run_tag}", property_prefix(algo));
+        statements.push((algo.clone(), algorithm_query(algo, &property, &opts)?));
+    }
+    let mut runs = Vec::with_capacity(statements.len());
+
+    for (algo, query) in statements {
+        eprintln!("Estimating {algo}: {query}");
+        let estimate = EstimateQueryInput::builder()
+            .organization_id(org.to_string())
+            .graph_id(graph.to_string())
+            .query(query.clone())
+            .build()?;
+        let est_ru = match client.estimate_query(estimate).await {
             Ok(out) => {
                 eprintln!(
-                    "  estimated_read_units={} class={:?}",
-                    out.estimated_read_units, out.execution_class
+                    "  estimated_read_units={} class={}",
+                    out.estimated_read_units,
+                    out.execution_class.as_str()
                 );
-                Some(out.estimated_read_units as u64)
+                Some(out.estimated_read_units.max(0) as u64)
             }
-            Err(e) => {
-                eprintln!("  estimate warning: {e}");
+            Err(err) => {
+                eprintln!("  estimate warning: {}", describe_error(&err));
                 None
             }
         };
 
-        let started = Instant::now();
-        let created = client
-            .create_query_job(
-                CreateQueryJobInput::builder()
-                    .organization_id(conn.organization_id.clone())
-                    .graph_id(args.graph_id.clone())
-                    .query(query.clone())
-                    .build()?,
-            )
-            .await
-            .with_context(|| format!("create_query_job failed for {algo}"))?;
+        eprintln!("Running {algo}...");
+        let (job, data) = run_query_job(
+            &client,
+            org,
+            graph,
+            &query,
+            Duration::from_secs(args.poll_seconds.max(1)),
+            Duration::from_secs(args.timeout_seconds),
+        )
+        .await;
+        let summary = data.as_ref().and_then(|j| j.summary.value());
+        let completed_iterations =
+            summary.and_then(|s| s.completed_iterations.value().map(|v| (*v).max(0) as u64));
+        let component_count =
+            summary.and_then(|s| s.component_count.value().map(|v| (*v).max(0) as u64));
+        let triangle_count =
+            summary.and_then(|s| s.triangle_count.value().map(|v| (*v).max(0) as u64));
 
-        let job_id = created.job.id.clone();
-        eprintln!("Started {algo} job {job_id}");
-
-        let final_job = loop {
-            tokio::time::sleep(Duration::from_secs(args.poll_seconds)).await;
-            let job = client
-                .get_query_job(
-                    GetQueryJobInput::builder()
-                        .organization_id(conn.organization_id.clone())
-                        .graph_id(args.graph_id.clone())
-                        .job_id(job_id.clone())
-                        .build()?,
+        let node_property = match data.as_ref().and_then(|j| j.result.value()) {
+            Some(QueryJobResult::NodeProperty(result)) if job.succeeded() => Some(result.clone()),
+            _ => None,
+        };
+        let write_back = match node_property {
+            None => None,
+            Some(result) => {
+                let nodes_written = result.nodes_written.max(0) as u64;
+                let read_back_query = read_back_query(&result.property);
+                let back = read_back(
+                    &client,
+                    org,
+                    graph,
+                    &read_back_query,
+                    result.generation,
+                    Duration::from_secs(args.timeout_seconds),
                 )
-                .await
-                .with_context(|| format!("get_query_job failed for {job_id}"))?
-                .job;
+                .await;
+                let graph_node_count = match GetGraphInput::builder()
+                    .organization_id(org.to_string())
+                    .graph_id(graph.to_string())
+                    .build()
+                {
+                    Ok(input) => client
+                        .get_graph(input)
+                        .await
+                        .ok()
+                        .map(|out| out.graph.node_count.max(0) as u64),
+                    Err(_) => None,
+                };
 
-            match job.status {
-                QueryJobStatus::Succeeded | QueryJobStatus::Failed | QueryJobStatus::Cancelled => {
-                    break job;
+                let mut problems = write_back_problems(nodes_written, back.count);
+                let (bfs_query, bfs_reachable) = if algo == "bfs" {
+                    let query = bfs_reachable_query(&result.property);
+                    let reached = read_back(
+                        &client,
+                        org,
+                        graph,
+                        &query,
+                        result.generation,
+                        Duration::from_secs(args.timeout_seconds),
+                    )
+                    .await;
+                    problems.extend(bfs_problems(reached.count));
+                    (Some(query), reached.count)
+                } else {
+                    (None, None)
+                };
+                // The connectivity check is about the whole graph: with one
+                // edge type, every node that type does not touch is its own component.
+                let component = (algo == "wcc")
+                    .then(|| {
+                        component_check(component_count, nodes_written, args.max_component_ratio)
+                    })
+                    .flatten();
+                let connected = component
+                    .filter(|_| opts.edge_type.is_none())
+                    .map(|(_, ok)| ok);
+                if connected == Some(false) {
+                    problems.push(format!(
+                        "{} components over {nodes_written} nodes: the graph is not connected, edges are missing",
+                        component_count.unwrap_or(0)
+                    ));
                 }
-                _ => {
-                    eprintln!(
-                        "  {:6.0}s {algo} status={:?}",
-                        started.elapsed().as_secs_f64(),
-                        job.status
-                    );
-                }
+                Some(WriteBackCheck {
+                    property: result.property.clone(),
+                    value_type: result.value_type.as_str().to_string(),
+                    computed_from_generation: result.computed_from_generation.max(0) as u64,
+                    generation: result.generation.max(0) as u64,
+                    nodes_written,
+                    read_back_query,
+                    read_back_method: back.method,
+                    read_back_count: back.count,
+                    read_back_ms: back.ms,
+                    read_back_error: back.error,
+                    graph_node_count,
+                    bfs_source: opts.bfs_source.clone().filter(|_| algo == "bfs"),
+                    bfs_reachable_query: bfs_query,
+                    bfs_reachable_count: bfs_reachable,
+                    component_ratio: component.map(|(ratio, _)| ratio),
+                    connected,
+                    verified: problems.is_empty(),
+                    problems,
+                })
             }
         };
 
-        let wall_seconds = started.elapsed().as_secs_f64();
-        let summary = final_job.summary.value();
         let run = AlgorithmRunReport {
             algorithm: algo.clone(),
-            query,
-            job_id,
-            status: format!("{:?}", final_job.status),
-            failure_reason: final_job.failure_reason.value().map(|r| format!("{r:?}")),
-            wall_seconds,
-            estimated_read_units: est_ru
-                .or_else(|| final_job.estimated_read_units.value().map(|v| *v as u64)),
-            actual_read_units: final_job.read_units.value().map(|v| *v as u64),
-            completed_iterations: summary
-                .and_then(|s| s.completed_iterations.value().map(|v| *v as u64)),
-            component_count: summary.and_then(|s| s.component_count.value().map(|v| *v as u64)),
-            triangle_count: summary.and_then(|s| s.triangle_count.value().map(|v| *v as u64)),
+            options: opts.clone(),
+            wall_seconds: job.wall_ms / 1000.0,
+            poll_seconds: args.poll_seconds.max(1),
+            estimated_read_units: est_ru.or(job.estimated_read_units),
+            actual_read_units: job.read_units,
+            estimated_customer_usd: job.estimated_customer_usd,
+            completed_iterations,
+            component_count,
+            triangle_count,
+            write_back,
+            job,
         };
-
         eprintln!(
-            "Finished {algo}: status={} wall={:.1}s ru={:?}",
-            run.status, run.wall_seconds, run.actual_read_units
+            "Finished {algo}: status={} wall={:.1}s ru={:?} usd={:?}",
+            run.job.status, run.wall_seconds, run.actual_read_units, run.estimated_customer_usd
         );
+        match &run.write_back {
+            Some(check) => eprintln!(
+                "  write-back: nodes_written={} read_back={:?} ({}) verified={} {}",
+                check.nodes_written,
+                check.read_back_count,
+                check.read_back_method.as_deref().unwrap_or("not read"),
+                check.verified,
+                check.problems.join("; ")
+            ),
+            None => eprintln!("  no result to verify"),
+        }
         runs.push(run);
     }
 
+    let failures: Vec<String> = runs
+        .iter()
+        .filter_map(|run| match &run.write_back {
+            _ if !run.job.succeeded() => {
+                Some(format!("{} ended {}", run.algorithm, run.job.status))
+            }
+            None => Some(format!("{} returned no node property", run.algorithm)),
+            Some(check) if !check.verified => {
+                Some(format!("{}: {}", run.algorithm, check.problems.join("; ")))
+            }
+            Some(_) => None,
+        })
+        .collect();
+
+    let run = RunMetadata::new(conn.probe_http_protocol().await);
     let report = AlgorithmsReport {
-        recorded_at_utc: Utc::now().to_rfc3339(),
+        recorded_at_utc: run.recorded_at_utc.clone(),
+        run,
         endpoint: conn.endpoint.clone(),
         graph_id: args.graph_id,
         scale: args.scale,
+        rate_card: RateCard::published(),
         runs,
     };
 
@@ -185,5 +623,187 @@ pub async fn run_algorithms(conn: &ConnectionConfig, args: AlgorithmsArgs) -> Re
         eprintln!("Saved algorithms report to {}", out_path.display());
     }
     println!("{json}");
+
+    if !failures.is_empty() {
+        bail!("algorithm verification failed: {}", failures.join(" | "));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> AlgorithmOptions {
+        AlgorithmOptions {
+            iterations: 10,
+            damping: 0.85,
+            tolerance: 0.0,
+            edge_type: None,
+            undirected: false,
+            bfs_source: None,
+        }
+    }
+
+    #[test]
+    fn bfs_names_its_source_and_lcc_takes_no_rounds() {
+        let from = AlgorithmOptions {
+            bfs_source: Some("Person:933".to_string()),
+            ..opts()
+        };
+        assert_eq!(
+            algorithm_query("bfs", "bench_bfs_1", &from).unwrap(),
+            "CALL bfs({source: 'Person:933', writeProperty: 'bench_bfs_1'})"
+        );
+        let quoted = AlgorithmOptions {
+            bfs_source: Some("O'Brien".to_string()),
+            undirected: true,
+            ..opts()
+        };
+        assert_eq!(
+            algorithm_query("bfs", "b", &quoted).unwrap(),
+            "CALL bfs({source: 'O\\'Brien', writeProperty: 'b', undirected: true})"
+        );
+        // No source: refused here, before a job is submitted.
+        assert!(algorithm_query("bfs", "b", &opts()).is_err());
+        assert_eq!(
+            algorithm_query("lcc", "bench_lcc_1", &from).unwrap(),
+            "CALL lcc({writeProperty: 'bench_lcc_1'})"
+        );
+        assert_eq!(property_prefix("bfs"), "bench_bfs");
+        assert_eq!(property_prefix("lcc"), "bench_lcc");
+    }
+
+    #[test]
+    fn bfs_must_reach_more_than_its_source() {
+        assert_eq!(
+            bfs_reachable_query("bench_bfs_1"),
+            "MATCH (n) WHERE n.bench_bfs_1 >= 0 AND n.bench_bfs_1 < 4294967295 RETURN count(n)"
+        );
+        assert!(bfs_problems(Some(3_181_724)).is_empty());
+        assert!(bfs_problems(Some(2)).is_empty());
+        // Every node holds a value after BFS, reached or not: a count of one
+        // means the search never left the source.
+        assert!(bfs_problems(Some(1))[0].contains("only its source"));
+        assert!(bfs_problems(Some(0))[0].contains("no node"));
+        assert!(bfs_problems(None)[0].contains("could not be read"));
+    }
+
+    #[test]
+    fn pagerank_states_damping_and_a_tolerance_that_runs_every_round() {
+        assert_eq!(
+            algorithm_query("pagerank", "bench_pr_1", &opts()).unwrap(),
+            "CALL pagerank({writeProperty: 'bench_pr_1', iterations: 10, damping: 0.85, tolerance: 0.0})"
+        );
+        // The server default tolerance, 1e-4, stops early: stating it changes the work done.
+        let early = AlgorithmOptions {
+            tolerance: 0.0001,
+            iterations: 20,
+            ..opts()
+        };
+        assert_eq!(
+            algorithm_query("pagerank", "p", &early).unwrap(),
+            "CALL pagerank({writeProperty: 'p', iterations: 20, damping: 0.85, tolerance: 0.0001})"
+        );
+    }
+
+    #[test]
+    fn edge_type_and_direction_are_optional() {
+        let knows = AlgorithmOptions {
+            edge_type: Some("knows".to_string()),
+            undirected: true,
+            ..opts()
+        };
+        assert_eq!(
+            algorithm_query("pagerank", "p", &knows).unwrap(),
+            "CALL pagerank({writeProperty: 'p', iterations: 10, damping: 0.85, tolerance: 0.0, edgeType: 'knows', undirected: true})"
+        );
+        assert_eq!(
+            algorithm_query("wcc", "w", &knows).unwrap(),
+            "CALL wcc({writeProperty: 'w', edgeType: 'knows', undirected: true})"
+        );
+        assert_eq!(
+            algorithm_query("wcc", "w", &opts()).unwrap(),
+            "CALL wcc({writeProperty: 'w'})"
+        );
+        assert_eq!(
+            algorithm_query("cdlp", "c", &opts()).unwrap(),
+            "CALL cdlp({writeProperty: 'c', iterations: 10})"
+        );
+    }
+
+    #[test]
+    fn bad_options_are_refused_before_a_job_is_submitted() {
+        assert!(algorithm_query("louvain", "p", &opts()).is_err());
+        for bad in [
+            AlgorithmOptions {
+                iterations: 0,
+                ..opts()
+            },
+            AlgorithmOptions {
+                damping: 1.0,
+                ..opts()
+            },
+            AlgorithmOptions {
+                damping: -0.1,
+                ..opts()
+            },
+            AlgorithmOptions {
+                tolerance: 1.0,
+                ..opts()
+            },
+            AlgorithmOptions {
+                tolerance: f64::NAN,
+                ..opts()
+            },
+            AlgorithmOptions {
+                edge_type: Some("knows'}) //".to_string()),
+                ..opts()
+            },
+            AlgorithmOptions {
+                edge_type: Some(String::new()),
+                ..opts()
+            },
+        ] {
+            assert!(algorithm_query("pagerank", "p", &bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_wrote_nothing_is_not_verified() {
+        assert!(write_back_problems(3_181_724, Some(3_181_724)).is_empty());
+        // Succeeded, zero nodes: the old report called this a pass.
+        let empty = write_back_problems(0, Some(0));
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].contains("no node"));
+        // The job's own count disagrees with what a query finds.
+        let short = write_back_problems(100, Some(60));
+        assert!(short[0].contains("finds the property on 60"));
+        // The read-back did not run: unverified, not passed.
+        assert!(write_back_problems(100, None)[0].contains("could not be read back"));
+        assert_eq!(
+            read_back_query("bench_pr_1"),
+            "MATCH (n) WHERE n.bench_pr_1 IS NOT NULL RETURN count(n)"
+        );
+    }
+
+    #[test]
+    fn wcc_component_ratio_flags_a_graph_with_missing_edges() {
+        // SNB with all 23 edge types: one giant component.
+        let (ratio, ok) = component_check(Some(1), 3_181_724, 0.05).unwrap();
+        assert!(ratio < 1e-6 && ok);
+        // An import that dropped the foreign-key edges: most messages are alone.
+        let (ratio, ok) = component_check(Some(2_900_000), 3_181_724, 0.05).unwrap();
+        assert!(ratio > 0.9 && !ok);
+        assert_eq!(component_check(None, 10, 0.05), None);
+        assert_eq!(component_check(Some(1), 0, 0.05), None);
+    }
+
+    #[test]
+    fn counts_parse_from_the_first_cell() {
+        let rows: Vec<ResultRow> = vec![vec![Some(ResultValue::Integer(42))]];
+        assert_eq!(first_count(&rows), Some(42));
+        assert_eq!(first_count(&[]), None);
+        assert_eq!(first_count(&[vec![None]]), None);
+    }
 }
