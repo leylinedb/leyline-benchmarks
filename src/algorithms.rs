@@ -799,7 +799,7 @@ mod tests {
     #[test]
     fn a_job_that_wrote_nothing_is_not_verified() {
         assert!(write_back_problems(3_181_724, Some(3_181_724)).is_empty());
-        // Succeeded, zero nodes: the old report called this a pass.
+        // Succeeded, zero nodes: a job status alone would call this a pass.
         let empty = write_back_problems(0, Some(0));
         assert_eq!(empty.len(), 1);
         assert!(empty[0].contains("no node"));

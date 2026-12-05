@@ -533,6 +533,8 @@ pub struct OpRecord {
     pub client_us: u64,
     pub dispatch_lag_us: u64,
     pub retries: u32,
+    /// A failed write that may nevertheless have been applied: see [`SendOutcome`].
+    pub may_have_committed: bool,
     pub outcome: OpOutcome,
 }
 
@@ -564,28 +566,56 @@ fn retry_delay(detail: &ErrorDetail, attempt: u32) -> Duration {
     }
 }
 
+/// What a request and its same-token retries came to.
+#[derive(Debug)]
+pub struct SendOutcome<T> {
+    /// The last attempt's answer.
+    pub result: Result<T, ErrorDetail>,
+    pub retries: u32,
+    /// The request failed, and an attempt, not necessarily the last, ended
+    /// with the write possibly applied. A later definite refusal of the same
+    /// token does not undo a first attempt that committed, so the audit must
+    /// allow for that increment.
+    pub may_have_committed: bool,
+}
+
 /// Send a write, and send it again with the same client token while the
 /// service answers with a temporary conflict. The token makes the retry
 /// idempotent: a first attempt that committed is replayed, not applied twice.
-/// Returns the final outcome and the number of retries.
 pub async fn send_with_idempotent_retry<T, F, Fut>(
     client_token: &str,
     max_retries: u32,
     mut send: F,
-) -> (Result<T, ErrorDetail>, u32)
+) -> SendOutcome<T>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<T, ErrorDetail>>,
 {
     let mut retries = 0;
+    let mut in_doubt = false;
     loop {
         match send(client_token.to_string()).await {
-            Ok(value) => return (Ok(value), retries),
-            Err(detail) if retries < max_retries && retry_same_token(&detail) => {
-                tokio::time::sleep(retry_delay(&detail, retries)).await;
-                retries += 1;
+            // An acknowledged write is counted as acknowledged: nothing is in doubt.
+            Ok(value) => {
+                return SendOutcome {
+                    result: Ok(value),
+                    retries,
+                    may_have_committed: false,
+                };
             }
-            Err(detail) => return (Err(detail), retries),
+            Err(detail) => {
+                in_doubt |= write_outcome_unknown(&detail);
+                if retries < max_retries && retry_same_token(&detail) {
+                    tokio::time::sleep(retry_delay(&detail, retries)).await;
+                    retries += 1;
+                } else {
+                    return SendOutcome {
+                        result: Err(detail),
+                        retries,
+                        may_have_committed: in_doubt,
+                    };
+                }
+            }
         }
     }
 }
@@ -712,8 +742,9 @@ impl StageAggregate {
                 if rec.retries > 0 && retry_same_token(&detail) {
                     self.retries.retries_exhausted += 1;
                 }
+                // Any attempt in doubt counts, not only the last one.
                 if rec.op.is_write()
-                    && write_outcome_unknown(&detail)
+                    && rec.may_have_committed
                     && let Some(counter) = rec.counter
                 {
                     self.unknown[counter] += 1;
@@ -1067,8 +1098,11 @@ async fn execute_one_op(
 
     let started = Instant::now();
     let token = Uuid::new_v4().to_string();
-    let (result, retries) =
-        send_with_idempotent_retry(&token, if is_write { write_retries } else { 0 }, send).await;
+    let SendOutcome {
+        result,
+        retries,
+        may_have_committed,
+    } = send_with_idempotent_retry(&token, if is_write { write_retries } else { 0 }, send).await;
     let client_us = started.elapsed().as_micros().clamp(1, HIST_MAX_US as u128) as u64;
 
     let outcome = match result {
@@ -1107,6 +1141,7 @@ async fn execute_one_op(
         client_us,
         dispatch_lag_us: plan.dispatch_lag_us,
         retries,
+        may_have_committed,
         outcome,
     });
 }

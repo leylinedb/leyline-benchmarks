@@ -940,7 +940,7 @@ mod tests {
         let usd =
             customer_storage_usd_per_month(Some(10_000_000_000), Some(2_000_000_000)).unwrap();
         assert!((usd - 1.20).abs() < 1e-9, "{usd}");
-        // The raw object-storage rate the report used to print is 4.3 times lower.
+        // A raw object-storage rate is about 4.3 times lower, and is not what a customer pays.
         let object_storage_rate = 10.0 * 0.023;
         assert!(usd > 4.0 * object_storage_rate);
 

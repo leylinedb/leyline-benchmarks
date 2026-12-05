@@ -507,7 +507,7 @@ mod tests {
         assert!(by_name("keyset_page").keyset && by_name("keyset_page").requires_index);
         assert!(by_name("sorted_page_indexed").requires_index);
         assert!(!by_name("sorted_page").requires_index);
-        // The heterogeneous traversals use the edge types a merged-fk import used to lose.
+        // The heterogeneous traversals use edge types that a merged-fk import does not load.
         for edge in ["hasCreator", "replyOf", "isLocatedIn", "isPartOf"] {
             assert!(
                 cases

@@ -101,7 +101,9 @@ fn validate_same_run(reports: &[LadderReport], min_overlap: f64) -> Result<()> {
         for worker in &report.worker_ids {
             if !seen_workers.insert(worker.as_str()) {
                 bail!(
-                    "worker '{worker}' appears twice: the same ladder file was given more than once"
+                    "worker '{worker}' appears twice: either the same ladder file was given more \
+                     than once, or two workers ran with the same --worker-id. Give each worker \
+                     its own --worker-id."
                 );
             }
         }
@@ -742,7 +744,10 @@ mod tests {
     fn the_same_file_twice_is_rejected() {
         let mut twice = pair();
         twice[1] = twice[0].clone();
-        assert!(rejected(&twice).contains("appears twice"));
+        let message = rejected(&twice);
+        assert!(message.contains("appears twice"), "{message}");
+        // Two machines started from one copied command line look the same.
+        assert!(message.contains("its own --worker-id"), "{message}");
 
         // Two workers that drew identical arrival times are one bursty worker.
         let mut same_seed = pair();

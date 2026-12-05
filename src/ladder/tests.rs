@@ -20,6 +20,7 @@ fn ok_record(op: OpKind, counter: Option<usize>, client_us: u64) -> OpRecord {
         client_us,
         dispatch_lag_us: 10,
         retries: 0,
+        may_have_committed: false,
         outcome: OpOutcome::Ok {
             read_units: 2,
             server_exec_us: Some(500),
@@ -42,6 +43,7 @@ fn err_record(op: OpKind, counter: Option<usize>, client_us: u64, detail: ErrorD
         client_us,
         dispatch_lag_us: 10,
         retries: 0,
+        may_have_committed: write_outcome_unknown(&detail),
         outcome: OpOutcome::Err(detail),
     }
 }
@@ -58,8 +60,8 @@ fn achieved_rate_never_exceeds_the_offered_rate() {
         assert!(achieved <= rate + 1e-9, "{achieved} > {rate}");
         assert!((achieved - rate).abs() < 1e-9);
     }
-    // The old divisor was the span of send times, (N - 1) / rate, which
-    // reported 3000 requests in 30 s as more than 100 req/s.
+    // The divisor is the stage window, not the span of the send times: 3000
+    // requests in a 30 s window are exactly 100 req/s.
     assert_eq!(achieved_ok_rps(3000, 30), 100.0);
     assert_eq!(achieved_ok_rps(1500, 30), 50.0);
     assert_eq!(achieved_ok_rps(0, 30), 0.0);
@@ -595,9 +597,10 @@ async fn materialization_pending_is_retried_with_the_same_client_token() {
             }
         }
     };
-    let (result, retries) = send_with_idempotent_retry("token-1", 3, send).await;
-    assert_eq!(result.unwrap(), "committed");
-    assert_eq!(retries, 2);
+    let sent = send_with_idempotent_retry("token-1", 3, send).await;
+    assert_eq!(sent.result.unwrap(), "committed");
+    assert_eq!(sent.retries, 2);
+    assert!(!sent.may_have_committed);
     assert_eq!(*tokens.lock().unwrap(), vec!["token-1"; 3]);
 }
 
@@ -611,12 +614,14 @@ async fn retries_stop_at_the_limit_and_final_refusals_are_not_retried() {
             async { Err::<(), _>(conflict("materializationPending")) }
         }
     };
-    let (result, retries) = send_with_idempotent_retry("t", 1, always_pending).await;
+    let sent = send_with_idempotent_retry("t", 1, always_pending).await;
     assert_eq!(
-        result.unwrap_err().reason.as_deref(),
+        sent.result.unwrap_err().reason.as_deref(),
         Some("materializationPending")
     );
-    assert_eq!(retries, 1);
+    assert_eq!(sent.retries, 1);
+    // Refused before it was applied, every time: nothing is in doubt.
+    assert!(!sent.may_have_committed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     let calls = Arc::new(AtomicU32::new(0));
@@ -627,9 +632,77 @@ async fn retries_stop_at_the_limit_and_final_refusals_are_not_retried() {
             async { Err::<(), _>(conflict("writeConflict")) }
         }
     };
-    let (_, retries) = send_with_idempotent_retry("t", 3, spent).await;
-    assert_eq!(retries, 0);
+    let sent = send_with_idempotent_retry("t", 3, spent).await;
+    assert_eq!(sent.retries, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A send whose attempts answer with these 409 reasons in turn; `None` is success.
+fn answering(
+    reasons: &'static [Option<&'static str>],
+) -> impl FnMut(String) -> std::future::Ready<Result<(), ErrorDetail>> {
+    let mut attempt = 0;
+    move |_token: String| {
+        let answer = reasons[attempt.min(reasons.len() - 1)];
+        attempt += 1;
+        std::future::ready(match answer {
+            None => Ok(()),
+            Some(reason) => Err(conflict(reason)),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_in_doubt_stays_in_doubt_when_its_retry_is_refused() {
+    // The first attempt may have committed; the retry of the same token is
+    // then refused for good. The increment may be in the graph.
+    let sent = send_with_idempotent_retry(
+        "t",
+        3,
+        answering(&[Some("writeOutcomeUnknown"), Some("writeConflict")]),
+    )
+    .await;
+    assert_eq!(sent.retries, 1);
+    let last = sent.result.as_ref().unwrap_err();
+    assert_eq!(last.reason.as_deref(), Some("writeConflict"));
+    assert!(
+        !write_outcome_unknown(last),
+        "the last error alone is definite"
+    );
+    assert!(sent.may_have_committed);
+
+    // The aggregator widens that counter's range, so the audit accepts the
+    // one increment more than was acknowledged.
+    let mut agg = StageAggregate::new(2);
+    let mut rec = err_record(
+        OpKind::SyncWrite,
+        Some(1),
+        300_000,
+        conflict("writeConflict"),
+    );
+    rec.retries = sent.retries;
+    rec.may_have_committed = sent.may_have_committed;
+    agg.record(rec);
+    assert_eq!(agg.unknown, vec![0, 1]);
+    let keys = vec!["c0".to_string(), "c1".to_string()];
+    let audit = audit_counters(&keys, &[5, 5], &[0, 0], &agg.unknown, &[5, 6]);
+    assert!(audit.iter().all(|c| c.within_bounds));
+
+    // A retry that succeeds settles it: the write is acknowledged, not in doubt.
+    let sent =
+        send_with_idempotent_retry("t", 3, answering(&[Some("writeOutcomeUnknown"), None])).await;
+    assert!(sent.result.is_ok());
+    assert!(!sent.may_have_committed);
+
+    // A temporary refusal followed by a definite one was never applied.
+    let sent = send_with_idempotent_retry(
+        "t",
+        3,
+        answering(&[Some("materializationPending"), Some("writeConflict")]),
+    )
+    .await;
+    assert!(sent.result.is_err());
+    assert!(!sent.may_have_committed);
 }
 
 #[test]

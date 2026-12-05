@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn merged_sample_draws_from_every_stratum_before_any_twice() {
-        // The old sampler returned one contiguous run: all of stratum 0.
+        // A sample must not be one contiguous run of keys, such as all of stratum 0.
         let strata: Vec<Vec<String>> = (0..9)
             .map(|s| (0..50).map(|i| format!("Person:{}{i:03}", s + 1)).collect())
             .collect();
