@@ -453,8 +453,33 @@ fn first_header(base: &Path, section: Section, kind: &str) -> Result<Option<Vec<
     }
 }
 
+/// What `prepare` recorded about the directory it wrote: `None` when `base`
+/// has no manifest and so is not a `prepare` output. A manifest that cannot be
+/// read is an error, because a guess would misstate which rows the files hold.
+pub fn read_prepare_manifest(base: &Path) -> Result<Option<PrepareSummary>> {
+    let manifest = base.join(PREPARED_MANIFEST);
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("failed to read {}", manifest.display()))?;
+    let summary = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "{} is not a manifest `prepare` wrote; run `prepare` again",
+            manifest.display()
+        )
+    })?;
+    Ok(Some(summary))
+}
+
 /// Decide layout and snapshot kind of a directory that holds `static/` and `dynamic/`.
 fn classify(base: &Path) -> Result<LocalDataset> {
+    if base.join(IN_PROGRESS_MARKER).exists() {
+        bail!(
+            "{} holds the unfinished output of an interrupted `prepare`; run `prepare` again",
+            base.display()
+        );
+    }
     let projected_only = EDGE_SPECS
         .iter()
         .filter(|e| e.merged != EdgeDir)
@@ -1131,19 +1156,66 @@ pub mod test_support {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    pub const ALIVE: &str = "2019-12-30T00:00:00.000+00:00";
+    pub const DELETED: &str = "2012-03-01T00:00:00.000+00:00";
+    pub const CREATED: &str = "2010-05-01T00:00:00.000+00:00";
+    pub const RAW_PROJECTED: &str = "graphs/csv/raw/composite-projected-fk";
+
+    /// A raw-mode projected dataset: every type has one row alive at the
+    /// default snapshot instant, and every dynamic type one row deleted before it.
+    pub fn write_raw_projected(src: &TempDir) {
+        use super::Section::Dynamic;
+        use super::{EDGE_SPECS, NODE_TYPES, node_columns, node_section};
+        let base = RAW_PROJECTED;
+        for kind in NODE_TYPES {
+            let section = node_section(kind);
+            let mut cols: Vec<&str> = node_columns(kind).to_vec();
+            let mut live = vec!["7"; cols.len()];
+            let mut dead = vec!["8"; cols.len()];
+            if section == Dynamic {
+                cols.splice(1..1, ["deletionDate", "explicitlyDeleted"]);
+                live = vec![CREATED, ALIVE, "false"];
+                live.extend(vec!["7"; cols.len() - 3]);
+                dead = vec![CREATED, DELETED, "true"];
+                dead.extend(vec!["8"; cols.len() - 3]);
+            }
+            let mut body = format!("{}\n{}\n", cols.join("|"), live.join("|"));
+            if section == Dynamic {
+                body.push_str(&format!("{}\n", dead.join("|")));
+            }
+            src.write(
+                &format!("{base}/{}/{kind}/part-0.csv", section.dir()),
+                &body,
+            );
+        }
+        for spec in EDGE_SPECS {
+            let body = if spec.section == Dynamic {
+                format!(
+                    "creationDate|deletionDate|{}|{}\n{CREATED}|{ALIVE}|7|7\n{CREATED}|{DELETED}|8|8\n",
+                    spec.src_col, spec.dst_col
+                )
+            } else {
+                format!("{}|{}\n7|7\n", spec.src_col, spec.dst_col)
+            };
+            src.write(
+                &format!("{base}/{}/{}/part-0.csv", spec.section.dir(), spec.dir),
+                &body,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::TempDir;
+    use super::test_support::{
+        ALIVE, CREATED, DELETED, RAW_PROJECTED, TempDir, write_raw_projected,
+    };
     use super::*;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
     const RAW_MERGED: &str = "graphs/csv/raw/composite-merged-fk";
-    const ALIVE: &str = "2019-12-30T00:00:00.000+00:00";
-    const DELETED: &str = "2012-03-01T00:00:00.000+00:00";
-    const CREATED: &str = "2010-05-01T00:00:00.000+00:00";
 
     fn strings(cols: &[&str]) -> Vec<String> {
         cols.iter().map(|c| c.to_string()).collect()
@@ -1634,42 +1706,8 @@ mod tests {
     fn raw_projected_dataset_is_filtered_without_projection() {
         let src = TempDir::new("raw-projected-src");
         let out = TempDir::new("raw-projected-out");
-        let base = "graphs/csv/raw/composite-projected-fk";
-        for kind in NODE_TYPES {
-            let section = node_section(kind);
-            let mut cols: Vec<&str> = node_columns(kind).to_vec();
-            let mut live = vec!["7"; cols.len()];
-            let mut dead = vec!["8"; cols.len()];
-            if section == Dynamic {
-                cols.splice(1..1, ["deletionDate", "explicitlyDeleted"]);
-                live = vec![CREATED, ALIVE, "false"];
-                live.extend(vec!["7"; cols.len() - 3]);
-                dead = vec![CREATED, DELETED, "true"];
-                dead.extend(vec!["8"; cols.len() - 3]);
-            }
-            let mut body = format!("{}\n{}\n", cols.join("|"), live.join("|"));
-            if section == Dynamic {
-                body.push_str(&format!("{}\n", dead.join("|")));
-            }
-            src.write(
-                &format!("{base}/{}/{kind}/part-0.csv", section.dir()),
-                &body,
-            );
-        }
-        for spec in EDGE_SPECS {
-            let body = if spec.section == Dynamic {
-                format!(
-                    "creationDate|deletionDate|{}|{}\n{CREATED}|{ALIVE}|7|7\n{CREATED}|{DELETED}|8|8\n",
-                    spec.src_col, spec.dst_col
-                )
-            } else {
-                format!("{}|{}\n7|7\n", spec.src_col, spec.dst_col)
-            };
-            src.write(
-                &format!("{base}/{}/{}/part-0.csv", spec.section.dir(), spec.dir),
-                &body,
-            );
-        }
+        let base = RAW_PROJECTED;
+        write_raw_projected(&src);
 
         let dataset = resolve_local_dataset(src.path()).unwrap();
         assert_eq!(dataset.layout, FkLayout::CompositeProjectedFk);

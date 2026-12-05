@@ -501,10 +501,14 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
     let (person_pairs, person_pair_queries_failed) = person_pairs_from(pair_outcomes);
     if person_pair_queries_failed > 0 {
         eprintln!(
-            "warning: {person_pair_queries_failed} of {} pair queries failed; {} pairs were found. \
-             With too few pairs, common_neighbors reads persons who are not two hops apart.",
+            "warning: {person_pair_queries_failed} of {} pair queries failed; {} pairs were found.{}",
             person_keys.len().min(args.pairs),
-            person_pairs.len()
+            person_pairs.len(),
+            if person_pairs.is_empty() {
+                " With no pair, common_neighbors reads two sampled persons who are usually not two hops apart."
+            } else {
+                " common_neighbors reads only the pairs found."
+            }
         );
     }
 

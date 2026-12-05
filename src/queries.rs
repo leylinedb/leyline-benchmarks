@@ -44,8 +44,9 @@ pub struct SamplingProvenance {
     /// Sampled Person keys that were looked up in the graph, and how many were absent.
     pub person_keys_checked: usize,
     pub person_keys_missing: usize,
-    /// Two-hop pair queries that failed. With too few pairs, `common_neighbors`
-    /// falls back to two sampled persons who are usually not two hops apart.
+    /// Two-hop pair queries that failed. `common_neighbors` reads the pairs
+    /// that were found; only with no pair at all does it fall back to two
+    /// sampled persons, who are usually not two hops apart.
     #[serde(default)]
     pub person_pair_queries_failed: usize,
 }

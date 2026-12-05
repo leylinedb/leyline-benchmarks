@@ -61,7 +61,9 @@ pub struct AlgorithmsArgs {
     #[arg(long)]
     pub edge_type: Option<String>,
 
-    /// Follow edges in both directions (PageRank and CDLP; WCC always does).
+    /// Treat every edge as undirected. Sent to each algorithm. It changes
+    /// PageRank, CDLP, BFS (which otherwise follows edges forward from its
+    /// source only) and LCC; WCC ignores direction either way.
     #[arg(long)]
     pub undirected: bool,
 

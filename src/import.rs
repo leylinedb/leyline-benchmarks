@@ -24,8 +24,8 @@ use crate::pricing::{self, RateCard};
 use crate::snb::{
     DEFAULT_SNAPSHOT_AT, EDGE_SPECS, FkLayout, LocalDatasetFile, NODE_TYPES, PrepareSummary,
     SnapshotCutoff, SnapshotKind, build_import_mappings, default_types, discover_local_files,
-    ensure_prepared, missing_types, read_local_headers, resolve_local_dataset,
-    standard_snb_headers,
+    ensure_prepared, missing_types, read_local_headers, read_prepare_manifest,
+    resolve_local_dataset, standard_snb_headers,
 };
 
 /// Where datagen `--mode bi --explode-edges` puts the bulk-load CSVs.
@@ -475,19 +475,17 @@ fn plan_local_import(
     types: &BTreeSet<String>,
 ) -> Result<LocalPlan> {
     let source = resolve_local_dataset(local_dir)?;
-    let (base, prepare) = if source.needs_prepare() {
+    let (base, manifest) = if source.needs_prepare() {
         let cutoff = SnapshotCutoff::parse(snapshot_at)?;
-        let summary =
-            tokio::task::block_in_place(|| ensure_prepared(&source, staging_dir, &cutoff))?;
+        let summary = ensure_prepared(&source, staging_dir, &cutoff)?;
         (staging_dir.to_path_buf(), Some(summary))
     } else {
-        (source.base.clone(), None)
+        // A directory `prepare` wrote says what it was made from. Its manifest
+        // must be readable: without it the report would call rows cut at a
+        // snapshot instant a bi initial snapshot.
+        let manifest = read_prepare_manifest(&source.base)?;
+        (source.base.clone(), manifest)
     };
-    // A directory `prepare` wrote says what it was made from.
-    let manifest = prepare.clone().or_else(|| {
-        let text = std::fs::read_to_string(base.join("prepared.json")).ok()?;
-        serde_json::from_str::<PrepareSummary>(&text).ok()
-    });
     let (source_layout, source_snapshot, snapshot_at) = match &manifest {
         Some(m) => (m.source_layout, m.source_snapshot, m.snapshot_at.clone()),
         None => (source.layout, source.snapshot, None),
@@ -533,12 +531,11 @@ pub async fn run_import(conn: &ConnectionConfig, args: ImportArgs) -> Result<()>
                 .staging_dir
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("data/prepared").join(&args.scale));
-            Some(plan_local_import(
-                local_dir,
-                &staging,
-                &args.snapshot_at,
-                &types,
-            )?)
+            // Preparing a dataset reads and writes every file: keep it off the
+            // async workers.
+            Some(tokio::task::block_in_place(|| {
+                plan_local_import(local_dir, &staging, &args.snapshot_at, &types)
+            })?)
         }
         None => None,
     };
@@ -1058,6 +1055,58 @@ mod tests {
         assert!(format!("{raw}").contains("deleted rows"));
         // A bucket folder that merely contains the letters "raw" is fine.
         assert!(resolve_s3_prefix("drawings/snb", false).is_ok());
+    }
+
+    #[test]
+    fn a_local_import_reports_what_its_files_were_made_from() {
+        use crate::snb::test_support::{TempDir, write_raw_projected};
+        let src = TempDir::new("plan-src");
+        let staging = TempDir::new("plan-staging");
+        write_raw_projected(&src);
+        let types = default_types();
+        let at = "2013-01-01T00:00:00.000+00:00";
+
+        // A raw dataset is prepared into the staging directory first.
+        let plan = plan_local_import(src.path(), staging.path(), "2013-01-01", &types).unwrap();
+        assert_eq!(plan.source_layout, FkLayout::CompositeProjectedFk);
+        assert_eq!(plan.source_snapshot, SnapshotKind::Raw);
+        assert_eq!(plan.snapshot_at.as_deref(), Some(at));
+        assert_eq!(plan.files.len(), 31);
+        assert!(
+            plan.files
+                .iter()
+                .all(|f| f.path.starts_with(staging.path()))
+        );
+        assert!(plan.prepare.is_some());
+
+        // The prepared directory given as --local-dir still says it was cut
+        // from raw data, at which instant.
+        let other_staging = TempDir::new("plan-unused");
+        let again =
+            plan_local_import(staging.path(), other_staging.path(), "2099-01-01", &types).unwrap();
+        assert_eq!(again.source_snapshot, SnapshotKind::Raw);
+        assert_eq!(again.snapshot_at.as_deref(), Some(at));
+        assert_eq!(again.prepare, plan.prepare);
+        let semantics = snapshot_semantics(again.source_snapshot, again.snapshot_at.as_deref());
+        assert!(semantics.contains("alive at 2013-01-01"), "{semantics}");
+
+        // A manifest that cannot be read is refused, not guessed around.
+        std::fs::write(staging.path().join("prepared.json"), "{").unwrap();
+        let err = plan_local_import(staging.path(), other_staging.path(), "2013-01-01", &types)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("run `prepare` again"),
+            "{err:#}"
+        );
+
+        // An interrupted prepare is not a dataset.
+        std::fs::remove_file(staging.path().join("prepared.json")).unwrap();
+        std::fs::write(staging.path().join(".prepare-in-progress"), "").unwrap();
+        let err = plan_local_import(staging.path(), other_staging.path(), "2013-01-01", &types)
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("interrupted"), "{err:#}");
     }
 
     #[test]
