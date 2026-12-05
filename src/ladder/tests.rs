@@ -17,6 +17,7 @@ fn ok_record(op: OpKind, counter: Option<usize>, client_us: u64) -> OpRecord {
     OpRecord {
         op,
         counter,
+        completed_epoch_s: 1_700_000_000,
         client_us,
         dispatch_lag_us: 10,
         retries: 0,
@@ -40,6 +41,7 @@ fn err_record(op: OpKind, counter: Option<usize>, client_us: u64, detail: ErrorD
     OpRecord {
         op,
         counter,
+        completed_epoch_s: 1_700_000_000,
         client_us,
         dispatch_lag_us: 10,
         retries: 0,
@@ -755,4 +757,39 @@ fn retry_delay_honours_retry_after_and_backs_off() {
     assert_eq!(retry_delay(&detail, 0), Duration::from_secs(1));
     detail.retry_after_seconds = Some(600);
     assert_eq!(retry_delay(&detail, 0), Duration::from_secs(5));
+}
+
+#[test]
+fn per_second_timeline_buckets_group_outcomes_by_utc_second() {
+    let mut agg = StageAggregate::new(0);
+    let mut r1 = ok_record(OpKind::ReadPoint, None, 10_000);
+    r1.completed_epoch_s = 1_700_000_001;
+    let mut r2 = ok_record(OpKind::ReadHop1, None, 30_000);
+    r2.completed_epoch_s = 1_700_000_001;
+    let mut r3 = err_record(
+        OpKind::ReadHub,
+        None,
+        50_000,
+        conflict("materializationPending"),
+    );
+    r3.completed_epoch_s = 1_700_000_002;
+    agg.record(r1);
+    agg.record(r2);
+    agg.record(r3);
+
+    let timeline: Vec<SecondBucket> = agg
+        .buckets
+        .iter()
+        .map(|(&sec, b)| b.summarize(sec))
+        .collect();
+    assert_eq!(timeline.len(), 2);
+    assert_eq!(timeline[0].epoch_second, 1_700_000_001);
+    assert_eq!(timeline[0].completed_ok, 2);
+    assert_eq!(timeline[0].errors_total, 0);
+    assert_eq!(timeline[0].read_units_total, 4);
+    assert_eq!(timeline[0].ok_latency_ms.as_ref().unwrap().count, 2);
+    assert_eq!(timeline[1].epoch_second, 1_700_000_002);
+    assert_eq!(timeline[1].completed_ok, 0);
+    assert_eq!(timeline[1].errors_total, 1);
+    assert!(timeline[1].ok_latency_ms.is_none());
 }

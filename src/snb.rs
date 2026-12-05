@@ -15,11 +15,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use flate2::read::MultiGzDecoder;
 use leylinedb::ImportMapping;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -443,6 +444,22 @@ fn has_sections(dir: &Path) -> bool {
     dir.join("static").is_dir() || dir.join("dynamic").is_dir()
 }
 
+fn is_gzip_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".gz"))
+}
+
+fn open_csv_reader(path: &Path, capacity: usize) -> Result<BufReader<Box<dyn Read>>> {
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let reader: Box<dyn Read> = if is_gzip_path(path) {
+        Box::new(MultiGzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    Ok(BufReader::with_capacity(capacity, reader))
+}
+
 fn csv_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if !dir.is_dir() {
@@ -453,7 +470,10 @@ fn csv_files(dir: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if entry.file_type()?.is_file() && name.ends_with(".csv") && !name.starts_with('.') {
+        if entry.file_type()?.is_file()
+            && (name.ends_with(".csv") || name.ends_with(".csv.gz"))
+            && !name.starts_with('.')
+        {
             files.push(entry.path());
         }
     }
@@ -462,9 +482,8 @@ fn csv_files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_header(path: &Path) -> Result<Vec<String>> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut first_line = String::new();
-    BufReader::new(file).read_line(&mut first_line)?;
+    open_csv_reader(path, 64 * 1024)?.read_line(&mut first_line)?;
     Ok(first_line
         .trim_end_matches(['\r', '\n'])
         .split('|')
@@ -833,8 +852,7 @@ fn prepare_file(
     cutoff: &SnapshotCutoff,
     counts: &mut BTreeMap<String, TypeCounts>,
 ) -> Result<()> {
-    let file = File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut reader = open_csv_reader(src, 1 << 20)?;
     let mut line = Vec::new();
     if reader.read_until(b'\n', &mut line)? == 0 {
         return Ok(());
@@ -847,7 +865,12 @@ fn prepare_file(
     let col = |name: &str| header.iter().position(|c| c == name);
     let creation = col("creationDate");
     let deletion = col("deletionDate");
-    let fname = src.file_name().context("source file has no name")?;
+    let raw_fname = src
+        .file_name()
+        .context("source file has no name")?
+        .to_string_lossy();
+    let out_fname = raw_fname.strip_suffix(".gz").unwrap_or(&raw_fname);
+    let fname = std::ffi::OsStr::new(out_fname);
 
     // Foreign-key columns to project. A merged node file must have all of them.
     let mut fk_outputs = Vec::new();
@@ -1105,7 +1128,7 @@ pub fn reservoir_sample_ids(
         let id = col("id").with_context(|| format!("{}: no 'id' column", path.display()))?;
         let creation = col("creationDate");
         let deletion = col("deletionDate");
-        let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
+        let mut reader = open_csv_reader(&path, 1 << 20)?;
         let mut line = Vec::new();
         reader.read_until(b'\n', &mut line)?;
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1948,5 +1971,104 @@ mod tests {
                 .len(),
             900
         );
+    }
+
+    #[test]
+    fn gzipped_csv_files_discover_read_headers_sample_and_prepare() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let write_gz = |root: &TempDir, rel: &str, body: &str| {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(body.as_bytes()).unwrap();
+            std::fs::write(path, enc.finish().unwrap()).unwrap();
+        };
+
+        let src = TempDir::new("gz-projected-src");
+        let base = "graphs/csv/bi/composite-projected-fk/initial_snapshot";
+        for kind in NODE_TYPES {
+            let section = node_section(kind);
+            let cols = node_columns(kind);
+            let row = vec!["42"; cols.len()].join("|");
+            write_gz(
+                &src,
+                &format!("{base}/{}/{kind}/part-0.csv.gz", section.dir()),
+                &format!("{}\n{row}\n", cols.join("|")),
+            );
+        }
+        for spec in EDGE_SPECS {
+            let cols = standard_header(spec.dir).unwrap();
+            let row = vec!["42"; cols.len()].join("|");
+            write_gz(
+                &src,
+                &format!("{base}/{}/{}/part-0.csv.gz", spec.section.dir(), spec.dir),
+                &format!("{}\n{row}\n", cols.join("|")),
+            );
+        }
+
+        let dataset = resolve_local_dataset(src.path()).unwrap();
+        assert_eq!(dataset.layout, FkLayout::CompositeProjectedFk);
+        assert_eq!(dataset.snapshot, SnapshotKind::BiInitialSnapshot);
+        assert!(!dataset.needs_prepare());
+
+        let files = discover_local_files(&dataset.base, &default_types()).unwrap();
+        assert_eq!(files.len(), 31);
+        assert!(files.iter().all(|f| f.upload_name.ends_with(".csv.gz")));
+
+        let headers = read_local_headers(&files).unwrap();
+        assert!(missing_types(&headers, &default_types()).is_empty());
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let ids = reservoir_sample_ids(&dataset, "Person", 10, &cutoff(), &mut rng).unwrap();
+        assert_eq!(ids, vec!["42"]);
+
+        let raw_src = TempDir::new("gz-raw-src");
+        let raw_out = TempDir::new("gz-raw-out");
+        let raw_base = RAW_PROJECTED;
+        for kind in NODE_TYPES {
+            let section = node_section(kind);
+            let mut cols: Vec<&str> = node_columns(kind).to_vec();
+            let mut live = vec!["7"; cols.len()];
+            if section == Dynamic {
+                cols.insert(1, "deletionDate");
+                cols.insert(2, "explicitlyDeleted");
+                live[0] = CREATED;
+                live.insert(1, ALIVE);
+                live.insert(2, "false");
+            }
+            write_gz(
+                &raw_src,
+                &format!("{raw_base}/{}/{kind}/part-0.csv.gz", section.dir()),
+                &format!("{}\n{}\n", cols.join("|"), live.join("|")),
+            );
+        }
+        for spec in EDGE_SPECS {
+            let mut cols = standard_header(spec.dir).unwrap();
+            let mut live = vec!["7"; cols.len()];
+            if spec.section == Dynamic {
+                cols.insert(1, "deletionDate".to_string());
+                cols.insert(2, "explicitlyDeleted".to_string());
+                live[0] = CREATED;
+                live.insert(1, ALIVE);
+                live.insert(2, "false");
+            }
+            write_gz(
+                &raw_src,
+                &format!(
+                    "{raw_base}/{}/{}/part-0.csv.gz",
+                    spec.section.dir(),
+                    spec.dir
+                ),
+                &format!("{}\n{}\n", cols.join("|"), live.join("|")),
+            );
+        }
+        let raw_dataset = resolve_local_dataset(raw_src.path()).unwrap();
+        assert_eq!(raw_dataset.snapshot, SnapshotKind::Raw);
+        let summary = ensure_prepared(&raw_dataset, raw_out.path(), &cutoff()).unwrap();
+        assert_eq!(summary.counts["Person"].rows_written, 1);
+        assert!(raw_out.path().join("dynamic/Person/part-0.csv").is_file());
+        assert!(!raw_out.path().join("dynamic/Person/part-0.csv.gz").exists());
     }
 }

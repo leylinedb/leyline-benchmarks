@@ -335,6 +335,19 @@ impl StageCost {
     }
 }
 
+/// Per-second wall-clock metrics for a stage, aligned to UTC epoch seconds so
+/// multi-worker runs merge cleanly into one continuous time series.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SecondBucket {
+    pub epoch_second: i64,
+    pub completed_ok: u64,
+    pub errors_total: u64,
+    pub read_units_total: u64,
+    pub ok_latency_ms: Option<HistogramSummary>,
+    pub server_exec_ms: Option<HistogramSummary>,
+    pub server_open_ms: Option<HistogramSummary>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StageReport {
     pub stage_index: usize,
@@ -381,6 +394,9 @@ pub struct StageReport {
     /// How late the load generator sent each request against its schedule. A
     /// large value means the client, not the service, was the bottleneck.
     pub dispatch_lag_ms: Option<HistogramSummary>,
+    /// Per-second wall-clock throughput, latency, and read-unit buckets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<SecondBucket>,
     pub write_audit: Option<WriteAudit>,
 }
 
@@ -408,8 +424,19 @@ pub fn new_histogram() -> Histogram<u64> {
     Histogram::<u64>::new_with_bounds(1, HIST_MAX_US, 3).expect("valid histogram bounds")
 }
 
+/// Auto-resizing 2-significant-figure histogram for per-second timeline buckets:
+/// starts at a few KiB and grows only to the latencies actually observed.
+fn new_bucket_histogram() -> Histogram<u64> {
+    Histogram::<u64>::new(2).expect("valid bucket histogram")
+}
+
 fn record_us(hist: &mut Histogram<u64>, micros: u128) {
     let _ = hist.record(micros.clamp(1, HIST_MAX_US as u128) as u64);
+}
+
+fn record_bucket_us(hist: &mut Option<Histogram<u64>>, micros: u128) {
+    let h = hist.get_or_insert_with(new_bucket_histogram);
+    record_us(h, micros);
 }
 
 pub fn summarize_histogram(h: &Histogram<u64>) -> Option<HistogramSummary> {
@@ -551,6 +578,8 @@ pub struct OpRecord {
     pub op: OpKind,
     /// The counter a write incremented.
     pub counter: Option<usize>,
+    /// Wall-clock UTC second when the request finished.
+    pub completed_epoch_s: i64,
     /// From the first send to the final outcome, retries included.
     pub client_us: u64,
     pub dispatch_lag_us: u64,
@@ -642,6 +671,40 @@ where
     }
 }
 
+pub struct SecondAggregate {
+    pub completed_ok: u64,
+    pub errors_total: u64,
+    pub read_units_total: u64,
+    pub ok_us: Option<Histogram<u64>>,
+    pub server_exec_us: Option<Histogram<u64>>,
+    pub server_open_us: Option<Histogram<u64>>,
+}
+
+impl SecondAggregate {
+    fn new() -> Self {
+        Self {
+            completed_ok: 0,
+            errors_total: 0,
+            read_units_total: 0,
+            ok_us: None,
+            server_exec_us: None,
+            server_open_us: None,
+        }
+    }
+
+    fn summarize(&self, epoch_second: i64) -> SecondBucket {
+        SecondBucket {
+            epoch_second,
+            completed_ok: self.completed_ok,
+            errors_total: self.errors_total,
+            read_units_total: self.read_units_total,
+            ok_latency_ms: self.ok_us.as_ref().and_then(summarize_histogram),
+            server_exec_ms: self.server_exec_us.as_ref().and_then(summarize_histogram),
+            server_open_ms: self.server_open_us.as_ref().and_then(summarize_histogram),
+        }
+    }
+}
+
 /// Everything one stage measured. Owned by a single aggregator task that
 /// receives finished requests over a channel, so request tasks never contend
 /// for a lock on the histograms.
@@ -655,6 +718,7 @@ pub struct StageAggregate {
     pub server_open_us: Histogram<u64>,
     pub server_exec_us: Histogram<u64>,
     pub dispatch_lag_us: Histogram<u64>,
+    pub buckets: BTreeMap<i64, SecondAggregate>,
     pub error_counts: BTreeMap<String, u64>,
     pub completed_ok: u64,
     pub errors_total: u64,
@@ -685,6 +749,7 @@ impl StageAggregate {
             server_open_us: new_histogram(),
             server_exec_us: new_histogram(),
             dispatch_lag_us: new_histogram(),
+            buckets: BTreeMap::new(),
             error_counts: BTreeMap::new(),
             completed_ok: 0,
             errors_total: 0,
@@ -708,6 +773,10 @@ impl StageAggregate {
             self.retries.requests_retried += 1;
             self.retries.retry_attempts += rec.retries as u64;
         }
+        let bucket = self
+            .buckets
+            .entry(rec.completed_epoch_s)
+            .or_insert_with(SecondAggregate::new);
         match rec.outcome {
             OpOutcome::Ok {
                 read_units,
@@ -720,11 +789,16 @@ impl StageAggregate {
                 self.completed_ok += 1;
                 self.read_units_total += read_units;
                 record_us(&mut self.ok_us, rec.client_us as u128);
+                bucket.completed_ok += 1;
+                bucket.read_units_total += read_units;
+                record_bucket_us(&mut bucket.ok_us, rec.client_us as u128);
                 if let Some(us) = server_exec_us {
                     record_us(&mut self.server_exec_us, us as u128);
+                    record_bucket_us(&mut bucket.server_exec_us, us as u128);
                 }
                 if let Some(us) = server_open_us {
                     record_us(&mut self.server_open_us, us as u128);
+                    record_bucket_us(&mut bucket.server_open_us, us as u128);
                 }
                 self.max_generation = self.max_generation.max(generation.unwrap_or(0));
                 if rec.retries > 0 {
@@ -759,6 +833,7 @@ impl StageAggregate {
             }
             OpOutcome::Err(detail) => {
                 self.errors_total += 1;
+                bucket.errors_total += 1;
                 record_us(&mut self.error_us, rec.client_us as u128);
                 *self.error_counts.entry(detail.count_key()).or_insert(0) += 1;
                 if rec.retries > 0 && retry_same_token(&detail) {
@@ -1157,9 +1232,11 @@ async fn execute_one_op(
         }
         Err(detail) => OpOutcome::Err(detail),
     };
+    let completed_epoch_s = Utc::now().timestamp();
     let _ = records.send(OpRecord {
         op: plan.op,
         counter: plan.counter,
+        completed_epoch_s,
         client_us,
         dispatch_lag_us: plan.dispatch_lag_us,
         retries,
@@ -1549,6 +1626,11 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
         server_open_ms: summarize_histogram(&agg.server_open_us),
         server_exec_ms: summarize_histogram(&agg.server_exec_us),
         dispatch_lag_ms: summarize_histogram(&agg.dispatch_lag_us),
+        timeline: agg
+            .buckets
+            .iter()
+            .map(|(&sec, bucket)| bucket.summarize(sec))
+            .collect(),
         write_audit,
     })
 }
