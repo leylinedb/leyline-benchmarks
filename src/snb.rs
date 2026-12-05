@@ -1769,6 +1769,59 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_node_file_without_its_foreign_key_column_is_refused() {
+        let src = TempDir::new("no-fk-src");
+        let out = TempDir::new("no-fk-out");
+        write_raw_merged(&src);
+        // Without the column there would be no hasType edge, and no error either.
+        src.write(
+            &format!("{RAW_MERGED}/static/Tag/part-0.csv"),
+            "id|name|url\n30|Mozart|u\n",
+        );
+        let dataset = resolve_local_dataset(src.path()).unwrap();
+        assert_eq!(dataset.layout, FkLayout::CompositeMergedFk);
+        let err = prepare_dataset(&dataset, out.path(), &cutoff()).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("no 'TypeTagClassId' column"), "{message}");
+        assert!(message.contains("Tag_hasType_TagClass"), "{message}");
+    }
+
+    #[test]
+    fn another_snapshot_instant_is_prepared_again() {
+        let src = TempDir::new("recut-src");
+        let out = TempDir::new("recut-out");
+        write_raw_projected(&src);
+        let dataset = resolve_local_dataset(src.path()).unwrap();
+
+        // At 2013-01-01 the row deleted in March 2012 is gone.
+        let late = ensure_prepared(&dataset, out.path(), &cutoff()).unwrap();
+        assert_eq!(
+            late.snapshot_at.as_deref(),
+            Some("2013-01-01T00:00:00.000+00:00")
+        );
+        assert_eq!(late.counts["Forum"].rows_written, 1);
+
+        // At 2011-01-01 it was still alive: the same source, a different graph.
+        let earlier = SnapshotCutoff::parse("2011-01-01").unwrap();
+        let early = ensure_prepared(&dataset, out.path(), &earlier).unwrap();
+        assert_eq!(
+            early.snapshot_at.as_deref(),
+            Some("2011-01-01T00:00:00.000+00:00")
+        );
+        assert_eq!(early.source_fingerprint, late.source_fingerprint);
+        assert_eq!(early.counts["Forum"].rows_written, 2);
+        assert_eq!(early.counts["Forum"].rows_not_in_snapshot, 0);
+        assert_eq!(
+            read(&out.path().join("dynamic/Forum_hasTag_Tag/part-0.csv"))
+                .lines()
+                .count(),
+            3
+        );
+        // The manifest on disk is the new one.
+        assert_eq!(read_prepare_manifest(out.path()).unwrap(), Some(early));
+    }
+
+    #[test]
     fn incomplete_dataset_is_refused() {
         let src = TempDir::new("incomplete-src");
         let out = TempDir::new("incomplete-out");

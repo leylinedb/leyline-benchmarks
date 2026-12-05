@@ -555,6 +555,36 @@ mod tests {
     }
 
     #[test]
+    fn hub_shapes_fall_back_to_sampled_tags_when_no_hot_tag_is_known() {
+        let mut keys = test_keys();
+        let cases = build_matrix_cases(&keys);
+        let hub = cases.iter().find(|c| c.name == "hub_tag_count").unwrap();
+        let key_at = |keys: &SampledKeys, trial: usize, mode: KeyMode| {
+            let (params, key) = hub.params_for(keys, trial, mode);
+            assert_eq!(key.as_deref(), Some(key_of(&params, "key").as_str()));
+            key_of(&params, "key")
+        };
+        // The ranked hot tags are used while there are any.
+        assert_eq!(key_at(&keys, 0, KeyMode::Rotate), "Tag:3");
+        assert_eq!(key_at(&keys, 1, KeyMode::Rotate), "Tag:1");
+
+        // An older keys file, or a ranking that found nothing: the sampled tags.
+        keys.hot_tag_keys = Vec::new();
+        let rotated: Vec<String> = (0..6).map(|t| key_at(&keys, t, KeyMode::Rotate)).collect();
+        assert_eq!(
+            rotated,
+            ["Tag:0", "Tag:1", "Tag:2", "Tag:3", "Tag:4", "Tag:0"]
+        );
+        assert_eq!(key_at(&keys, 0, KeyMode::Hot), "Tag:0");
+        assert_eq!(key_at(&keys, 4, KeyMode::Hot), "Tag:0");
+
+        // No tag at all: one fixed key, in either mode.
+        keys.tag_keys = Vec::new();
+        assert_eq!(key_at(&keys, 3, KeyMode::Rotate), "Tag:0");
+        assert_eq!(key_at(&keys, 3, KeyMode::Hot), "Tag:0");
+    }
+
+    #[test]
     fn rotate_uses_a_different_key_each_trial_and_hot_repeats_one() {
         let keys = test_keys();
         let cases = build_matrix_cases(&keys);
