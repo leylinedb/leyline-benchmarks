@@ -157,12 +157,21 @@ impl QueryCase {
             KeySource::MissingPerson => Some(MISSING_PERSON_KEY.to_string()),
             KeySource::PersonPair => {
                 let (a, b) = if keys.person_pairs.is_empty() {
-                    let a = pick(&keys.person_keys, trial, mode, "Person:933");
-                    let other = trial + keys.person_keys.len().max(2) / 2;
-                    (
-                        a,
-                        pick(&keys.person_keys, other, KeyMode::Rotate, "Person:1129"),
-                    )
+                    // No sampled pair: two persons half the pool apart. In hot
+                    // mode both ends stay the same on every trial.
+                    let first = match mode {
+                        KeyMode::Hot => 0,
+                        KeyMode::Rotate => trial,
+                    };
+                    let a = pick(&keys.person_keys, first, KeyMode::Rotate, "Person:933");
+                    // With fewer than two keys there is no second sampled person.
+                    let b = if keys.person_keys.len() < 2 {
+                        "Person:1129".to_string()
+                    } else {
+                        let other = first + keys.person_keys.len() / 2;
+                        pick(&keys.person_keys, other, KeyMode::Rotate, "Person:1129")
+                    };
+                    (a, b)
                 } else {
                     let index = match mode {
                         KeyMode::Hot => 0,
@@ -508,6 +517,40 @@ mod tests {
             );
         }
         assert_eq!(cases.iter().filter(|c| c.is_write).count(), 1);
+    }
+
+    #[test]
+    fn without_sampled_pairs_hot_mode_still_repeats_one_pair() {
+        let mut keys = test_keys();
+        assert!(keys.person_pairs.is_empty());
+        let cases = build_matrix_cases(&keys);
+        let pair = cases.iter().find(|c| c.name == "common_neighbors").unwrap();
+        let ends = |keys: &SampledKeys, trial: usize, mode: KeyMode| {
+            let (params, key) = pair.params_for(keys, trial, mode);
+            assert_eq!(key.as_deref(), Some(key_of(&params, "key").as_str()));
+            (key_of(&params, "key"), key_of(&params, "other"))
+        };
+        // Hot: the same two persons on every trial.
+        let hot = ends(&keys, 0, KeyMode::Hot);
+        assert_eq!(hot, ("Person:0".to_string(), "Person:20".to_string()));
+        assert_eq!(ends(&keys, 1, KeyMode::Hot), hot);
+        assert_eq!(ends(&keys, 7, KeyMode::Hot), hot);
+        // Rotate: both ends move, and stay apart.
+        assert_eq!(
+            ends(&keys, 1, KeyMode::Rotate),
+            ("Person:1".to_string(), "Person:21".to_string())
+        );
+        assert_eq!(
+            ends(&keys, 39, KeyMode::Rotate),
+            ("Person:39".to_string(), "Person:19".to_string())
+        );
+        // One sampled person is never paired with themselves.
+        keys.person_keys.truncate(1);
+        for mode in [KeyMode::Hot, KeyMode::Rotate] {
+            let (key, other) = ends(&keys, 3, mode);
+            assert_eq!(key, "Person:0");
+            assert_ne!(other, key);
+        }
     }
 
     #[test]

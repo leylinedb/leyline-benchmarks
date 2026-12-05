@@ -278,6 +278,52 @@ fn tag_degrees_from(outcomes: Vec<(String, Result<Vec<ResultRow>>)>) -> (Vec<Tag
     (degrees, failures)
 }
 
+/// How many sampled Person keys are looked up in the graph.
+const KEYS_CHECKED: usize = 21;
+
+/// The birthdays found by the key lookups, and how many keys were not in the
+/// graph. A person with no birthday is still in the graph.
+fn key_presence(lookups: &[Vec<ResultRow>]) -> (Vec<String>, usize) {
+    let mut birthdays = Vec::new();
+    let mut missing = 0;
+    for rows in lookups {
+        match rows.first() {
+            Some(row) => birthdays.extend(first_string(row)),
+            None => missing += 1,
+        }
+    }
+    (birthdays, missing)
+}
+
+/// More than half of the checked keys absent: the keys are not this graph's.
+fn mostly_missing(checked: usize, missing: usize) -> bool {
+    missing * 2 > checked
+}
+
+/// Split pair-query outcomes into the pairs found and a count of failed
+/// queries. A query that returned no row is not a failure: that person has
+/// nobody two hops away. The first failure is printed.
+fn person_pairs_from(outcomes: Vec<(String, Result<Vec<ResultRow>>)>) -> (Vec<[String; 2]>, usize) {
+    let mut pairs = Vec::new();
+    let mut failures = 0;
+    for (key, rows) in outcomes {
+        match rows {
+            Ok(rows) => {
+                if let Some(other) = rows.first().and_then(first_string) {
+                    pairs.push([key, other]);
+                }
+            }
+            Err(err) => {
+                if failures == 0 {
+                    eprintln!("Pair query failed for {key}: {err:#}");
+                }
+                failures += 1;
+            }
+        }
+    }
+    (pairs, failures)
+}
+
 /// The `top` highest-degree tags, hottest first; ties keep key order.
 pub fn rank_hot_tags(mut degrees: Vec<TagDegree>, top: usize) -> Vec<TagDegree> {
     degrees.sort_by(|a, b| b.degree.cmp(&a.degree).then_with(|| a.key.cmp(&b.key)));
@@ -333,25 +379,22 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
 
     // Look a few sampled persons up: this proves the keys are in the graph and
     // gives the birthday the filtered-scan shape compares against.
-    let mut birthdays = Vec::new();
-    let mut checked = 0;
-    let mut missing = 0;
-    for key in person_keys.iter().take(21) {
-        let rows = query_rows(
-            &client,
-            org,
-            graph,
-            "MATCH (p:Person {key: $key}) RETURN p.birthday",
-            Some(params_one("key", str_param(key.clone()))),
-        )
-        .await?;
-        checked += 1;
-        match rows.first() {
-            Some(row) => birthdays.extend(first_string(row)),
-            None => missing += 1,
-        }
+    let mut lookups = Vec::new();
+    for key in person_keys.iter().take(KEYS_CHECKED) {
+        lookups.push(
+            query_rows(
+                &client,
+                org,
+                graph,
+                "MATCH (p:Person {key: $key}) RETURN p.birthday",
+                Some(params_one("key", str_param(key.clone()))),
+            )
+            .await?,
+        );
     }
-    if missing * 2 > checked {
+    let checked = lookups.len();
+    let (mut birthdays, missing) = key_presence(&lookups);
+    if mostly_missing(checked, missing) {
         bail!(
             "{missing} of {checked} sampled Person keys are not in graph {graph}: \
              --data-dir is not the dataset this graph was imported from"
@@ -441,8 +484,7 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
     }
 
     // Person pairs two hops apart, so common-neighbour counts are not all zero.
-    let mut person_pairs = Vec::new();
-    let mut person_pair_queries_failed = 0usize;
+    let mut pair_outcomes = Vec::new();
     for key in person_keys.iter().take(args.pairs) {
         let mut params = params_one("key", str_param(key.clone()));
         params.insert("self".to_string(), str_param(key.clone()));
@@ -454,21 +496,9 @@ pub async fn run_sample(conn: &ConnectionConfig, args: SampleArgs) -> Result<()>
             Some(params),
         )
         .await;
-        match rows {
-            // No row: this person has nobody two hops away, which is not a failure.
-            Ok(rows) => {
-                if let Some(other) = rows.first().and_then(first_string) {
-                    person_pairs.push([key.clone(), other]);
-                }
-            }
-            Err(err) => {
-                if person_pair_queries_failed == 0 {
-                    eprintln!("Pair query failed for {key}: {err:#}");
-                }
-                person_pair_queries_failed += 1;
-            }
-        }
+        pair_outcomes.push((key.clone(), rows));
     }
+    let (person_pairs, person_pair_queries_failed) = person_pairs_from(pair_outcomes);
     if person_pair_queries_failed > 0 {
         eprintln!(
             "warning: {person_pair_queries_failed} of {} pair queries failed; {} pairs were found. \
@@ -627,6 +657,60 @@ mod tests {
         let keys: Vec<(&str, i64)> = degrees.iter().map(|t| (t.key.as_str(), t.degree)).collect();
         // A real zero is a degree; a failure is not ranked as zero.
         assert_eq!(keys, [("Tag:1", 40), ("Tag:3", 0)]);
+    }
+
+    #[test]
+    fn a_sample_mostly_absent_from_the_graph_is_refused() {
+        let found = |birthday: Option<&str>| -> Vec<ResultRow> {
+            vec![vec![birthday.map(|b| ResultValue::String(b.to_string()))]]
+        };
+        let absent = Vec::new;
+        // A person with no birthday is present: only a lookup with no row is missing.
+        let lookups = vec![
+            found(Some("1984-06-01")),
+            found(None),
+            absent(),
+            found(Some("1990-01-02")),
+        ];
+        let (birthdays, missing) = key_presence(&lookups);
+        assert_eq!(birthdays, ["1984-06-01", "1990-01-02"]);
+        assert_eq!(missing, 1);
+
+        // 10 of 21 missing passes, 11 of 21 is refused; exactly half is allowed.
+        assert!(!mostly_missing(KEYS_CHECKED, 10));
+        assert!(mostly_missing(KEYS_CHECKED, 11));
+        assert!(!mostly_missing(2, 1));
+        assert!(mostly_missing(1, 1));
+        assert!(!mostly_missing(0, 0));
+    }
+
+    #[test]
+    fn a_failed_pair_query_is_counted_and_an_empty_one_is_not() {
+        let other = |key: &str| -> Result<Vec<ResultRow>> {
+            Ok(vec![vec![Some(ResultValue::String(key.to_string()))]])
+        };
+        let (pairs, failures) = person_pairs_from(vec![
+            ("Person:1".to_string(), other("Person:9")),
+            // Nobody two hops away.
+            ("Person:2".to_string(), Ok(Vec::new())),
+            (
+                "Person:3".to_string(),
+                Err(anyhow::anyhow!("HTTP 429 throttled")),
+            ),
+            ("Person:4".to_string(), other("Person:7")),
+            (
+                "Person:5".to_string(),
+                Err(anyhow::anyhow!("HTTP 400 queryTimeout")),
+            ),
+        ]);
+        assert_eq!(failures, 2);
+        assert_eq!(
+            pairs,
+            [
+                ["Person:1".to_string(), "Person:9".to_string()],
+                ["Person:4".to_string(), "Person:7".to_string()],
+            ]
+        );
     }
 
     #[test]

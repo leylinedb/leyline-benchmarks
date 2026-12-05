@@ -12,7 +12,7 @@ use hdrhistogram::serialization::Deserializer;
 use crate::homepage::{HomepageArgs, run_homepage};
 use crate::ladder::{
     ArrivalProcess, HistogramSummary, LadderReport, RetryCounts, StageCost, StageReport,
-    WriteAudit, achieved_ok_rps, offered_rps, summarize_histogram,
+    WriteAudit, achieved_ok_rps, offered_rps, queued_commit_tps, summarize_histogram,
 };
 
 #[derive(Subcommand, Debug)]
@@ -202,7 +202,7 @@ fn validate_same_run(reports: &[LadderReport], min_overlap: f64) -> Result<()> {
 /// Combine the write audits of every worker of one stage. Each worker wrote to
 /// its own counters, so the merged audit lists them all and passes only when
 /// every one of them does.
-pub fn merge_write_audits(audits: &[&WriteAudit], stage_seconds: u64) -> Result<WriteAudit> {
+pub fn merge_write_audits(audits: &[&WriteAudit]) -> Result<WriteAudit> {
     let first = audits.first().context("no write audit to merge")?;
     let sum = |f: fn(&WriteAudit) -> u64| audits.iter().map(|a| f(a)).sum::<u64>();
 
@@ -235,6 +235,11 @@ pub fn merge_write_audits(audits: &[&WriteAudit], stage_seconds: u64) -> Result<
     let queued_succeeded = sum(|a| a.queued_succeeded);
     // The run's backlog is drained when the slowest worker's is.
     let drain_seconds = audits.iter().map(|a| a.drain_seconds).fold(0.0, f64::max);
+    // The workers ran together, so the run's commits span the longest window.
+    let commit_window_seconds = audits
+        .iter()
+        .map(|a| a.commit_window_seconds)
+        .fold(0.0, f64::max);
     Ok(WriteAudit {
         counters_seeded: counters.len(),
         sync_acked: sum(|a| a.sync_acked),
@@ -246,8 +251,8 @@ pub fn merge_write_audits(audits: &[&WriteAudit], stage_seconds: u64) -> Result<
         write_outcome_unknown: sum(|a| a.write_outcome_unknown),
         backlog_at_stage_end: sum(|a| a.backlog_at_stage_end),
         drain_seconds,
-        queued_commit_tps: (queued_succeeded > 0)
-            .then(|| queued_succeeded as f64 / (stage_seconds as f64 + drain_seconds)),
+        commit_window_seconds,
+        queued_commit_tps: queued_commit_tps(queued_succeeded, commit_window_seconds),
         queued_commit_lag_ms: merge_hist_opt(audits.iter().map(|a| &a.queued_commit_lag_ms))?,
         queued_commit_lag_note: first.queued_commit_lag_note.clone(),
         queued_visibility_lag_ms: merge_hist_opt(
@@ -300,7 +305,7 @@ fn merge_stage(index: usize, slice: &[&StageReport]) -> Result<StageReport> {
             slice.len()
         );
     } else {
-        Some(merge_write_audits(&audits, stage_seconds)?)
+        Some(merge_write_audits(&audits)?)
     };
 
     let completed_ok = sum_u(|s| s.completed_ok);
@@ -513,7 +518,9 @@ mod tests {
             write_outcome_unknown: 0,
             backlog_at_stage_end: 2,
             drain_seconds: 1.5,
-            queued_commit_tps: Some(5.0 * observed.len() as f64 / 31.5),
+            // A 30 s window, a 0.2 s tail of late responses, a 1.5 s drain.
+            commit_window_seconds: 31.7,
+            queued_commit_tps: queued_commit_tps(5 * observed.len() as u64, 31.7),
             queued_commit_lag_ms: None,
             queued_commit_lag_note: "not available".to_string(),
             queued_visibility_lag_ms: hist(100..110),
@@ -751,11 +758,9 @@ mod tests {
         let mut reports = pair();
         reports[0].stages[0].write_audit = Some(audit("a", &[15, 15]));
         reports[1].stages[0].write_audit = Some(audit("b", &[15, 15, 15]));
-        reports[1].stages[0]
-            .write_audit
-            .as_mut()
-            .unwrap()
-            .drain_seconds = 4.0;
+        let slow = reports[1].stages[0].write_audit.as_mut().unwrap();
+        slow.drain_seconds = 4.0;
+        slow.commit_window_seconds = 34.2;
         let merged = merge_reports(&reports, 0.9).unwrap();
         let a = merged.stages[0].write_audit.as_ref().unwrap();
 
@@ -774,7 +779,8 @@ mod tests {
         assert_eq!((a.expected_counter_sum, a.observed_counter_sum), (75, 75));
         assert_eq!(a.backlog_at_stage_end, 4);
         assert_eq!(a.drain_seconds, 4.0, "the slowest worker's drain");
-        assert!((a.queued_commit_tps.unwrap() - 25.0 / 34.0).abs() < 1e-9);
+        assert_eq!(a.commit_window_seconds, 34.2, "the longest worker's window");
+        assert!((a.queued_commit_tps.unwrap() - 25.0 / 34.2).abs() < 1e-9);
         assert_eq!(a.queued_visibility_lag_ms.as_ref().unwrap().count, 20);
         assert_eq!(a.poll_gap_ms.as_ref().unwrap().count, 4);
         assert!(a.queued_commit_lag_ms.is_none());
