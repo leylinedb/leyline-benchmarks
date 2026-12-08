@@ -538,6 +538,54 @@ async fn drain_seconds_anchors_at_stage_end_when_poll_cycle_spans_it() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn poll_cycle_stops_dispatching_after_drain_timeout_and_keeps_unpolled_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let stage_ended = Arc::new(OnceLock::new());
+    let now = Instant::now();
+    for counter in 0..3 {
+        tx.send(QueuedAccept {
+            write_id: format!("w{counter}"),
+            accepted_at: now,
+            counter,
+        })
+        .unwrap();
+    }
+    let _ = stage_ended.set(now);
+    drop(tx);
+
+    // With concurrency=1 and 200 ms per GetWrite, w0 is dispatched at t=0,
+    // w1 blocks on the semaphore until t=200 ms, and w2 sees elapsed >= 100 ms
+    // before acquiring a permit, so w2 is put back into `pending` unpolled.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let status = move |_write_id: String| {
+        let calls = Arc::clone(&calls_ref);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Observed::Pending
+        }
+    };
+
+    let out = poll_queued_writes(
+        rx,
+        status,
+        3,
+        Duration::from_millis(10),
+        1,
+        Duration::from_millis(100),
+        stage_ended,
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(out.still_pending, vec![1, 1, 1]);
+    assert!(out.drain_seconds >= 0.1);
+}
+
 #[test]
 fn default_poll_concurrency_supports_high_rate_drain() {
     use clap::Parser;
