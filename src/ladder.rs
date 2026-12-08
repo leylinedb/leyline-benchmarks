@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -138,7 +138,7 @@ pub struct LadderArgs {
     pub poll_interval_ms: u64,
 
     /// Concurrent `GetWrite` calls the poller may have in flight.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 128)]
     pub poll_concurrency: usize,
 
     /// Hard safety ceiling on total offered requests across all stages.
@@ -892,6 +892,8 @@ pub struct QueuedOutcomes {
     pub max_generation: u64,
     pub backlog_at_stage_end: u64,
     pub drain_seconds: f64,
+    backlog_settled_in_closing_cycle: u64,
+    last_settled_at: Option<Instant>,
     /// Read and write units `GetWrite` reported for committed writes, and how
     /// many writes it reported them for.
     pub read_units: u64,
@@ -911,6 +913,8 @@ impl QueuedOutcomes {
             max_generation: 0,
             backlog_at_stage_end: 0,
             drain_seconds: 0.0,
+            backlog_settled_in_closing_cycle: 0,
+            last_settled_at: None,
             read_units: 0,
             write_units: 0,
             usage_reported: 0,
@@ -918,7 +922,13 @@ impl QueuedOutcomes {
     }
 
     /// Apply one poll result. Returns whether the write is settled.
-    fn observe(&mut self, write: &mut PendingWrite, observed: Observed, at: Instant) -> bool {
+    fn observe(
+        &mut self,
+        write: &mut PendingWrite,
+        observed: Observed,
+        at: Instant,
+        stage_ended: Option<Instant>,
+    ) -> bool {
         match observed {
             Observed::Succeeded { generation, usage } => {
                 let lag = at.saturating_duration_since(write.accept.accepted_at);
@@ -930,6 +940,7 @@ impl QueuedOutcomes {
                     self.usage_reported += 1;
                 }
                 self.max_generation = self.max_generation.max(generation.unwrap_or(0));
+                self.record_settled(at, stage_ended);
                 true
             }
             Observed::Rejected { reason } => {
@@ -938,6 +949,7 @@ impl QueuedOutcomes {
                     .rejection_reasons
                     .entry(reason.unwrap_or_else(|| "unspecified".to_string()))
                     .or_insert(0) += 1;
+                self.record_settled(at, stage_ended);
                 true
             }
             Observed::Pending => {
@@ -950,6 +962,13 @@ impl QueuedOutcomes {
                 write.last_polled = Some(at);
                 false
             }
+        }
+    }
+
+    fn record_settled(&mut self, at: Instant, stage_ended: Option<Instant>) {
+        self.last_settled_at = Some(self.last_settled_at.map_or(at, |prev| prev.max(at)));
+        if stage_ended.is_some_and(|ended| at > ended) {
+            self.backlog_settled_in_closing_cycle += 1;
         }
     }
 }
@@ -968,6 +987,7 @@ pub async fn poll_queued_writes<F, Fut>(
     interval: Duration,
     concurrency: usize,
     drain_timeout: Duration,
+    stage_ended: Arc<OnceLock<Instant>>,
 ) -> QueuedOutcomes
 where
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
@@ -994,16 +1014,26 @@ where
             }
         }
         if closed && drain_started.is_none() {
-            drain_started = Some(Instant::now());
-            out.backlog_at_stage_end = pending.len() as u64;
+            // Anchor at the exact stage-end instant rather than after a long
+            // poll cycle returns, including writes that settled after stage end
+            // inside that closing cycle.
+            let ended = stage_ended.get().copied().unwrap_or_else(Instant::now);
+            drain_started = Some(ended);
+            out.backlog_at_stage_end = pending.len() as u64 + out.backlog_settled_in_closing_cycle;
         }
-        if let Some(started) = drain_started
-            && (pending.is_empty() || started.elapsed() >= drain_timeout)
-        {
-            if out.backlog_at_stage_end > 0 {
-                out.drain_seconds = started.elapsed().as_secs_f64();
+        if let Some(started) = drain_started {
+            let timed_out = started.elapsed() >= drain_timeout;
+            if pending.is_empty() || timed_out {
+                if out.backlog_at_stage_end > 0 {
+                    let finish = if timed_out {
+                        Instant::now()
+                    } else {
+                        out.last_settled_at.unwrap_or_else(Instant::now)
+                    };
+                    out.drain_seconds = finish.saturating_duration_since(started).as_secs_f64();
+                }
+                break;
             }
-            break;
         }
         if pending.is_empty() {
             tokio::time::sleep(interval).await;
@@ -1012,8 +1042,19 @@ where
 
         let cycle_started = Instant::now();
         let mut polls = JoinSet::new();
-        for write in pending.drain(..) {
+        let mut batch = std::mem::take(&mut pending).into_iter();
+        for write in batch.by_ref() {
+            if stage_ended
+                .get()
+                .is_some_and(|started| started.elapsed() >= drain_timeout)
+            {
+                pending.push(write);
+                pending.extend(batch);
+                break;
+            }
             let Ok(permit) = sem.clone().acquire_owned().await else {
+                pending.push(write);
+                pending.extend(batch);
                 break;
             };
             let status = status.clone();
@@ -1027,12 +1068,18 @@ where
             let Ok((mut write, observed, at)) = joined else {
                 continue;
             };
-            if !out.observe(&mut write, observed, at) {
+            // Only count closing-cycle settlements before `drain_started` is latched.
+            let closing_anchor = if drain_started.is_none() {
+                stage_ended.get().copied()
+            } else {
+                None
+            };
+            if !out.observe(&mut write, observed, at, closing_anchor) {
                 pending.push(write);
             }
         }
         let spent = cycle_started.elapsed();
-        if spent < interval {
+        if spent < interval && !(pending.is_empty() && stage_ended.get().is_some()) {
             tokio::time::sleep(interval - spent).await;
         }
     }
@@ -1348,6 +1395,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
     });
 
     let (queued_tx, queued_rx) = mpsc::unbounded_channel::<QueuedAccept>();
+    let stage_ended = Arc::new(OnceLock::new());
     let poller = {
         let client = env.audit_client.clone();
         let org = env.org_id.to_string();
@@ -1392,6 +1440,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
                 }
             }
         };
+        let stage_ended_poller = Arc::clone(&stage_ended);
         tokio::spawn(poll_queued_writes(
             queued_rx,
             status,
@@ -1399,6 +1448,7 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
             env.poll_interval,
             env.poll_concurrency,
             env.drain_timeout,
+            stage_ended_poller,
         ))
     };
 
@@ -1471,14 +1521,17 @@ async fn run_stage(env: &StageEnv<'_>, spec: &StageSpec) -> Result<StageReport> 
         }));
     }
     drop(record_tx);
-    drop(queued_tx);
 
     for h in handles {
         let _ = h.await;
     }
-    // Every sender is gone now: the aggregator finishes, and the poller turns
-    // to whatever queued writes are still uncommitted.
-    let elapsed_seconds = stage_start.elapsed().as_secs_f64();
+    // Every sender is gone now: latch the exact stage-end instant before
+    // closing `queued_rx` so the poller always reads the anchor once the
+    // channel disconnects, even if a poll cycle is already in flight.
+    let ended = Instant::now();
+    let _ = stage_ended.set(ended);
+    drop(queued_tx);
+    let elapsed_seconds = ended.saturating_duration_since(stage_start).as_secs_f64();
     let agg = aggregator.await.context("stage aggregator failed")?;
     let queued = poller.await.context("queued write poller failed")?;
 
@@ -1674,8 +1727,10 @@ pub async fn run_ladder(conn: &ConnectionConfig, args: LadderArgs) -> Result<()>
         args.max_in_flight.min(2048),
         args.request_timeout_seconds,
     )?;
-    // Audit/setup client keeps standard retries enabled.
-    let audit_client = conn.build_client(true, 64, 60)?;
+    // Audit/setup client keeps standard retries enabled and scales its pool
+    // with `--poll-concurrency` so receipt polling is not throttled below it.
+    let audit_pool = args.poll_concurrency.clamp(64, 512);
+    let audit_client = conn.build_client(true, audit_pool, 60)?;
     let http_protocol = conn.probe_http_protocol().await;
 
     let env = StageEnv {
