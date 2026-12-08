@@ -364,6 +364,7 @@ async fn visibility_lag_is_the_commit_delay_not_the_rest_of_the_stage() {
     // A stage of 1.2 s; every write commits 60 ms after acceptance.
     let (accepted, status) = committing_after(Duration::from_millis(60));
     let (tx, rx) = mpsc::unbounded_channel();
+    let stage_ended = Arc::new(OnceLock::new());
     let poller = tokio::spawn(poll_queued_writes(
         rx,
         status,
@@ -371,6 +372,7 @@ async fn visibility_lag_is_the_commit_delay_not_the_rest_of_the_stage() {
         Duration::from_millis(20),
         8,
         Duration::from_secs(5),
+        Arc::clone(&stage_ended),
     ));
 
     let stage = Instant::now();
@@ -389,6 +391,7 @@ async fn visibility_lag_is_the_commit_delay_not_the_rest_of_the_stage() {
     // The stage keeps running long after the last write committed.
     tokio::time::sleep(Duration::from_millis(800)).await;
     let stage_len = stage.elapsed();
+    let _ = stage_ended.set(Instant::now());
     drop(tx);
     let out = poller.await.unwrap();
 
@@ -428,6 +431,8 @@ async fn drain_seconds_times_only_the_backlog_after_the_stage() {
         .unwrap();
     }
     // The stage ends at once, with all four writes still uncommitted.
+    let stage_ended = Arc::new(OnceLock::new());
+    let _ = stage_ended.set(Instant::now());
     drop(tx);
     let out = poll_queued_writes(
         rx,
@@ -436,6 +441,7 @@ async fn drain_seconds_times_only_the_backlog_after_the_stage() {
         Duration::from_millis(20),
         4,
         Duration::from_secs(5),
+        stage_ended,
     )
     .await;
     assert_eq!(out.backlog_at_stage_end, 4);
@@ -460,6 +466,8 @@ async fn pending_and_rejected_writes_are_counted_per_counter() {
         })
         .unwrap();
     }
+    let stage_ended = Arc::new(OnceLock::new());
+    let _ = stage_ended.set(Instant::now());
     drop(tx);
     let status = |write_id: String| {
         std::future::ready(if write_id == "rejected" {
@@ -477,6 +485,7 @@ async fn pending_and_rejected_writes_are_counted_per_counter() {
         Duration::from_millis(10),
         2,
         Duration::from_millis(80),
+        stage_ended,
     )
     .await;
     assert_eq!(out.still_pending, vec![1, 0, 1]);
@@ -484,6 +493,61 @@ async fn pending_and_rejected_writes_are_counted_per_counter() {
     assert_eq!(out.rejection_reasons["statementRefused"], 1);
     assert_eq!(out.succeeded, vec![0, 0, 0]);
     assert!(out.drain_seconds >= 0.08);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_seconds_anchors_at_stage_end_when_poll_cycle_spans_it() {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let stage_ended = Arc::new(OnceLock::new());
+    tx.send(QueuedAccept {
+        write_id: "w0".to_string(),
+        accepted_at: Instant::now(),
+        counter: 0,
+    })
+    .unwrap();
+    // Single slow GetWrite takes 350 ms; stage ends at 100 ms while that poll
+    // is already in flight.
+    let status = |_write_id: String| async {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        Observed::Succeeded {
+            generation: Some(2),
+            usage: None,
+        }
+    };
+    let poller = tokio::spawn(poll_queued_writes(
+        rx,
+        status,
+        1,
+        Duration::from_millis(20),
+        4,
+        Duration::from_secs(5),
+        Arc::clone(&stage_ended),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = stage_ended.set(Instant::now());
+    drop(tx);
+
+    let out = poller.await.unwrap();
+    assert_eq!(out.succeeded, vec![1]);
+    assert_eq!(out.backlog_at_stage_end, 1);
+    assert!(
+        (out.drain_seconds - 0.25).abs() < 0.02,
+        "expected ~0.25 s drain past stage end, got {}",
+        out.drain_seconds
+    );
+}
+
+#[test]
+fn default_poll_concurrency_supports_high_rate_drain() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        ladder: LadderArgs,
+    }
+    let parsed = Wrapper::try_parse_from(["bench", "--keys", "keys.json"]).unwrap();
+    assert_eq!(parsed.ladder.poll_concurrency, 128);
 }
 
 // --- per-counter audit ---
